@@ -608,6 +608,26 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
             // back for this destination on a previous connection.
             let failed = crate::tunnel::failed_nodes_for(&target.address());
             let final_name = engine.outbounds.resolve_skipping(&rule, &failed).await;
+            if engine
+                .outbounds
+                .outbound(&final_name)
+                .is_some_and(|o| o.kind() == "Reject")
+            {
+                // The dial would fail at once and the flow would never reach
+                // the tracker, so the App's ad-block history would never see
+                // it: record the rejection synchronously, then reset the
+                // flow so the app fails fast instead of hanging.
+                crate::mobile::traffic_history::record_reject(
+                    &target.host(),
+                    &rule,
+                    &rule,
+                    "tcp",
+                    package.as_deref().unwrap_or(""),
+                );
+                relay_failed.store(true, Ordering::Relaxed);
+                done.store(true, Ordering::Relaxed);
+                return;
+            }
             let mut stream: BoxedStream = tokio::select! {
                 _ = cancel.notified() => {
                     relay_failed.store(true, Ordering::Relaxed);

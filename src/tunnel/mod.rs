@@ -206,6 +206,15 @@ impl Engine {
         count
     }
 
+    /// True when the resolved outbound refuses the connection (a REJECT
+    /// sentinel or a reject-type proxy). Checked by name would miss a
+    /// reject def with a custom name.
+    fn is_reject(&self, name: &str) -> bool {
+        self.outbounds
+            .outbound(name)
+            .is_some_and(|o| o.kind() == "Reject")
+    }
+
     /// Choose a rule target based on the active mode and the rule set.
     pub async fn decide(&self, target: &TargetAddr) -> String {
         let mode = self.mode.read().await.clone();
@@ -268,6 +277,18 @@ impl Engine {
             rule_target,
             final_name
         ));
+        if self.is_reject(&final_name) {
+            // The dial below fails at once and the flow never reaches the
+            // tracker, so record the rejection synchronously or the App's
+            // ad-block history never sees it.
+            crate::mobile::traffic_history::record_reject(
+                &target.host(),
+                &rule_target,
+                &rule_target,
+                "tcp",
+                "",
+            );
+        }
         match self.outbounds.connect_named(&final_name, target).await {
             Ok(stream) => Ok(stream),
             Err(e) => {
@@ -306,6 +327,21 @@ impl Engine {
                 rule_target,
                 final_name
             ));
+            if self.is_reject(&final_name) {
+                // A reject can never succeed: record it once and refuse
+                // immediately instead of burning the failover loop on it.
+                crate::mobile::traffic_history::record_reject(
+                    &target.host(),
+                    &rule_target,
+                    &rule_target,
+                    "udp",
+                    "",
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "rejected by rule",
+                ));
+            }
             match self.outbounds.connect_udp_named(&final_name, target).await {
                 Ok(conn) => return Ok((conn, rule_target, final_name)),
                 Err(e) => {
@@ -340,6 +376,19 @@ impl Engine {
     pub async fn handle(&self, target: TargetAddr, inbound: TcpStream, prefix: &[u8]) -> io::Result<()> {
         let rule_target = self.decide(&target).await;
         let final_name = self.outbounds.resolve(&rule_target).await;
+        if self.is_reject(&final_name) {
+            // The dial below fails at once and this tracker entry dies
+            // within milliseconds, far below the history sampler's 1 s
+            // tick, so record the rejection synchronously or the App's
+            // ad-block history never sees it.
+            crate::mobile::traffic_history::record_reject(
+                &target.host(),
+                &rule_target,
+                &rule_target,
+                "tcp",
+                "",
+            );
+        }
 
         tracing::info!(
             target = %target.address(),

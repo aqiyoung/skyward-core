@@ -266,6 +266,41 @@ fn sample_with(snapshot: Vec<ConnectionInfo>, now_ms: i64) {
     s.seen.retain(|id| live.contains(id));
 }
 
+/// Record one zero-byte decision (currently: a REJECT) straight into the
+/// current hour bucket, without waiting for the 1 s sampler.
+///
+/// A rejected connection never lives in the ConnectionTracker long enough
+/// to be sampled — on the TUN path it never enters the tracker at all (the
+/// flow returns before `connections.add()`), on the `handle()` path it dies
+/// within milliseconds of the failed dial — so without this the App's 7-day
+/// ad-block aggregation (which reads `getTrafficHistory`) can never see a
+/// blocked ad. The row carries `connections = 1` at 0 bytes, mirroring Go's
+/// `watch()` registering a connection at open time; the App aggregates by
+/// host, so `rule_payload` stays empty until `decide()` threads the matched
+/// rule's payload through.
+pub fn record_reject(host: &str, rule: &str, node: &str, network: &str, process: &str) {
+    let mut s = history().lock().unwrap();
+    load_once(&mut s);
+    let hour = local_hour_start_ms(now_millis());
+    let id = bucket_key(hour, host, rule, "", node, network, process);
+    let rev = s.revision + 1;
+    s.revision = rev;
+    let row = s.rows.entry(id.clone()).or_insert_with(|| HistoryRow {
+        id: id.clone(),
+        hour,
+        host: host.into(),
+        rule: rule.into(),
+        rule_payload: String::new(),
+        node: node.into(),
+        network: network.into(),
+        process: process.into(),
+        ..Default::default()
+    });
+    row.connections += 1;
+    row.revision = rev;
+    save(&s);
+}
+
 /// Public sample entry point (used by the background sampler and tests).
 pub fn sample(snapshot: Vec<ConnectionInfo>) {
     sample_with(snapshot, now_millis());
@@ -324,6 +359,19 @@ mod tests {
     // other when cargo runs them in parallel.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Reset the global history and point persistence at a scratch file
+    /// that does not exist. Resetting to `Default` alone is NOT isolation:
+    /// `load_once` reloads the shared `traffic-history.json` (which other
+    /// tests — and the sampler task started by `getTrafficHistory` — keep
+    /// saving to) as soon as `path` is `None` again.
+    fn reset_history(name: &str) {
+        let path = std::env::temp_dir().join(format!("skyward-test-history-{name}.json"));
+        let _ = std::fs::remove_file(&path);
+        let mut s = history().lock().unwrap();
+        *s = HistoryState::default();
+        s.path = Some(path);
+    }
+
     fn info(id: &str, host: &str, up: u64, down: u64) -> ConnectionInfo {
         ConnectionInfo {
             id: id.into(),
@@ -353,8 +401,7 @@ mod tests {
     #[test]
     fn sample_accumulates_and_read_filters_by_revision() {
         let _guard = TEST_LOCK.lock().unwrap();
-        // Isolate from any persistent file and previous state.
-        *history().lock().unwrap() = HistoryState::default();
+        reset_history("sample-accumulates");
 
         let base = 1_700_000_000_000i64;
         sample_with(vec![info("a", "example.com", 100, 200)], base);
@@ -384,6 +431,50 @@ mod tests {
     }
 
     #[test]
+    fn record_reject_creates_a_zero_byte_row() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_history("record-reject-one");
+
+        record_reject("doubleclick.net", "REJECT", "REJECT", "tcp", "");
+        let r0 = read(0);
+        let rows = r0["rows"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["host"] == "doubleclick.net")
+            .expect("reject row");
+        assert_eq!(row["connections"].as_u64().unwrap(), 1);
+        assert_eq!(row["upload"].as_u64().unwrap(), 0);
+        assert_eq!(row["download"].as_u64().unwrap(), 0);
+        assert_eq!(row["rule"].as_str().unwrap(), "REJECT");
+        let rev = r0["revision"].as_u64().unwrap();
+        assert!(rev >= 1);
+        // Nothing new past the current revision.
+        assert!(read(rev)["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn record_reject_accumulates_into_one_row() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_history("record-reject-accum");
+
+        record_reject("doubleclick.net", "REJECT", "REJECT", "tcp", "");
+        record_reject("doubleclick.net", "REJECT", "REJECT", "tcp", "");
+        record_reject("googlesyndication.com", "REJECT", "REJECT", "tcp", "");
+        let rows = read(0)["rows"].as_array().unwrap().clone();
+        let first = rows
+            .iter()
+            .find(|r| r["host"] == "doubleclick.net")
+            .unwrap();
+        assert_eq!(first["connections"].as_u64().unwrap(), 2);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["host"] == "googlesyndication.com")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn hour_bucket_uses_local_midnight() {
         // local_hour_start_ms must land on an exact hour boundary.
         let now = 1_700_000_000_000i64;
@@ -395,7 +486,7 @@ mod tests {
     #[test]
     fn connection_tracker_snapshot_feeds_history() {
         let _guard = TEST_LOCK.lock().unwrap();
-        *history().lock().unwrap() = HistoryState::default();
+        reset_history("tracker-snapshot");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
