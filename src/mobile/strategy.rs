@@ -208,28 +208,37 @@ pub fn country_of_name(name: &str) -> String {
         }
     }
     // Spelled-out names, longest first so "United Arab Emirates" wins over
-    // a shorter overlapping word.
+    // a shorter overlapping word. Go's spelledCountries is the full names
+    // plus every alias longer than two letters ("Holland" -> NL,
+    // "Turkiye" -> TR); two-letter aliases are handled by the token pass.
     let lower = name.to_lowercase();
-    let mut spelled: Vec<(&str, &str)> = COUNTRY_NAMES
+    let mut spelled: Vec<(String, String)> = COUNTRY_NAMES
         .iter()
-        .map(|(code, full)| (*code, *full))
+        .map(|(code, full)| (code.to_string(), full.to_lowercase()))
         .collect();
+    for (alias, code) in NAME_ALIASES {
+        if alias.len() > 2 {
+            spelled.push((code.to_string(), alias.to_lowercase()));
+        }
+    }
     spelled.sort_by_key(|(_, full)| std::cmp::Reverse(full.len()));
     for (code, full) in spelled {
-        if contains_word(&lower, &full.to_lowercase()) {
-            return code.to_string();
+        if contains_word(&lower, &full) {
+            return code;
         }
     }
     String::new()
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
+    // Go's boundary is "not a letter" (unicode.IsLetter), so a digit next
+    // to the word still counts as a boundary.
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(word) {
         let at = start + pos;
         let before = haystack[..at].chars().next_back();
         let after = haystack[at + word.len()..].chars().next();
-        let boundary = |c: Option<char>| c.map_or(true, |c| !c.is_alphanumeric());
+        let boundary = |c: Option<char>| c.map_or(true, |c| !c.is_alphabetic());
         if boundary(before) && boundary(after) {
             return true;
         }
@@ -299,7 +308,10 @@ mod tests {
 
     #[test]
     fn levels_match_members_exclude_and_country() {
-        let text = "version: 1\nexclude: {members: [BAD 01]}\nlevels:\n  - match: {name-contains: Fast}\n    pick: latency\n  - match: {countries: [US]}\n    pick: hold\n";
+        // Exclude matches by exact member name, like Go's
+        // StrategyMatch.Matches (slices.Contains) — "BAD 01" would not
+        // exclude "Fast BAD 01".
+        let text = "version: 1\nexclude: {members: [\"Fast BAD 01\"]}\nlevels:\n  - match: {name-contains: Fast}\n    pick: latency\n  - match: {countries: [US]}\n    pick: hold\n";
         let members = vec![
             ("Fast US 01".to_string(), false),
             ("Fast BAD 01".to_string(), false),

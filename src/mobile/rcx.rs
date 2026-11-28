@@ -414,7 +414,7 @@ pub async fn studio(args: Value) -> Value {
                     Vec::new()
                 };
                 return match super::strategy::strategy_levels(&source, &group, &members) {
-                    Ok(levels) => json!({ "strategyLevels": levels }),
+                    Ok(levels) => json!({ "strategyLevels": levels, "errors": [] }),
                     Err(e) => json!({ "errors": [{ "message": e }] }),
                 };
             }
