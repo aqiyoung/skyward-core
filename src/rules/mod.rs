@@ -11,6 +11,7 @@ use crate::common::TargetAddr;
 use crate::geo::GeoData;
 
 pub mod mrs;
+pub mod mrs_encode;
 pub mod provider;
 
 use provider::ProviderRegistry;

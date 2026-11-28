@@ -17,13 +17,18 @@ use std::sync::{Arc, OnceLock};
 
 use crate::common::VERSION;
 
+pub mod chain_inspect;
 pub mod country_table;
 pub mod log_bridge;
 pub mod profile_base;
 pub mod rcx;
+pub mod rule_sets;
 pub mod share_links;
 pub mod strategy;
 pub mod traffic_history;
+
+use chain_inspect::handle_inspect_chain;
+use rule_sets::{handle_compile_rule_set, handle_dump_rule_set};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MethodCall {
@@ -189,6 +194,11 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
             ok(&call.id, block_on(rcx::studio(args)).unwrap_or_else(|_| json!({})))
         }
         "validateConfig" => handle_validate_config(&call),
+        "decryptConfig" => handle_decrypt_config(&call),
+        "dumpRuleSet" => handle_dump_rule_set(&call),
+        "compileRuleSet" => handle_compile_rule_set(&call),
+        "getChainReport" => handle_get_chain_reports(&call),
+        "inspectChain" => handle_inspect_chain(&call),
         "setupConfig" => handle_setup_config(&call),
         "updateConfig" => handle_setup_config(&call),
         "quickSetup" => handle_quick_setup(&call),
@@ -1832,6 +1842,61 @@ fn handle_validate_config(call: &MethodCall) -> Vec<u8> {
     }
 }
 
+/// Decrypt an age-encrypted config file and return the plaintext, mirroring
+/// Go's `handleDecryptConfig` (filippo.io/age `DecryptBytes`). The App sends
+/// `{"path": ..., "age-secret-key": "AGE-SECRET-KEY-1..."}`.
+fn handle_decrypt_config(call: &MethodCall) -> Vec<u8> {
+    let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+        return err(&call.id, "invalid_arguments", "decryptConfig needs a path");
+    };
+    let Some(key) = call
+        .arguments
+        .get("age-secret-key")
+        .and_then(|v| v.as_str())
+    else {
+        return err(
+            &call.id,
+            "invalid_arguments",
+            "decryptConfig needs an age secret key",
+        );
+    };
+    let buf = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            return err(
+                &call.id,
+                "invalid_arguments",
+                format!("cannot read {}: {}", path, e),
+            );
+        }
+    };
+    let identity: age::x25519::Identity = match key.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return err(
+                &call.id,
+                "invalid_arguments",
+                "not a valid age secret key",
+            );
+        }
+    };
+    match age::decrypt(&identity, &buf) {
+        Ok(plain) => match String::from_utf8(plain) {
+            Ok(text) => ok(&call.id, Value::String(text)),
+            Err(_) => err(
+                &call.id,
+                "decrypt_failed",
+                "decrypted config is not valid UTF-8",
+            ),
+        },
+        Err(e) => err(
+            &call.id,
+            "decrypt_failed",
+            format!("age decrypt failed: {}", e),
+        ),
+    }
+}
+
 pub fn is_init() -> bool {
     IS_INIT.load(Ordering::Relaxed)
 }
@@ -1891,6 +1956,37 @@ mod tests {
         assert_eq!(r["result"], true);
         let r = response(invoke(br#"{"method":"getIsInit"}"#));
         assert_eq!(r["result"], true);
+    }
+
+    #[test]
+    fn decrypt_config_round_trips_age_ciphertext() {
+        use age::secrecy::ExposeSecret;
+        let identity = age::x25519::Identity::generate();
+        let secret = identity.to_string().expose_secret().to_string();
+        let plaintext = "port: 7890\nmode: rule\n";
+        let ciphertext = age::encrypt(&identity.to_public(), plaintext.as_bytes()).unwrap();
+        let path = std::env::temp_dir().join("skyward-test-decrypt-config.age");
+        std::fs::write(&path, &ciphertext).unwrap();
+        let input = serde_json::json!({
+            "id": "dec",
+            "method": "decryptConfig",
+            "arguments": {"path": path.to_string_lossy(), "age-secret-key": secret},
+        });
+        let r = response(invoke(input.to_string().as_bytes()));
+        assert!(r["error"].is_null(), "decryptConfig error: {:?}", r["error"]);
+        assert_eq!(r["result"].as_str().unwrap(), plaintext);
+        // A wrong key must fail honestly, not return garbage.
+        let other = age::x25519::Identity::generate();
+        let other_secret = other.to_string().expose_secret().to_string();
+        let input = serde_json::json!({
+            "id": "dec2",
+            "method": "decryptConfig",
+            "arguments": {"path": path.to_string_lossy(), "age-secret-key": other_secret},
+        });
+        let r = response(invoke(input.to_string().as_bytes()));
+        assert!(r["error"].is_object(), "wrong key should fail: {:?}", r);
+        assert_eq!(r["error"]["code"], "decrypt_failed");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
