@@ -33,6 +33,20 @@ impl GeoIpDatabase {
         self.entries.is_empty()
     }
 
+    /// The country an IP belongs to, if the database covers it
+    /// (the RCX exit vote; Go reads the same verdict from mmdb).
+    pub fn lookup(&self, ip: IpAddr) -> Option<String> {
+        for (code, cidrs) in &self.entries {
+            for (base, prefix) in cidrs {
+                let network = IpNet::new(*base, *prefix);
+                if network.map(|n| n.contains(&ip)).unwrap_or(false) {
+                    return Some(code.to_uppercase());
+                }
+            }
+        }
+        None
+    }
+
     pub fn contains(&self, country: &str, ip: IpAddr) -> bool {
         self.entries.iter().any(|(code, cidrs)| {
             code.eq_ignore_ascii_case(country)

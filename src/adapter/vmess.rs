@@ -720,6 +720,10 @@ impl Outbound for VmessOutbound {
         self.connect_cmd(target, COMMAND_TCP).await
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(
         &self,
         target: &TargetAddr,

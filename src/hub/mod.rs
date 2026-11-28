@@ -148,7 +148,7 @@ async fn route(req: Request<Body>, state: Arc<AppState>) -> Response<Body> {
             let result = if crate::runtime_state::engine().await.is_some() {
                 let path = state.config_path.read().await.clone();
                 let reloaded =
-                    crate::runtime_state::apply_config_from_path(&path.to_string_lossy()).await;
+                    crate::runtime_state::apply_config_from_path(&path.to_string_lossy(), false).await;
                 if reloaded.is_ok() {
                     // Reopen on a fresh thread, not inline: this handler runs
                     // on the JNI runtime, and the reopen block_ons on that

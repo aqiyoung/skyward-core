@@ -424,6 +424,10 @@ impl Outbound for TuicOutbound {
         }
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(&self, target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         let session = self.session().await?;
         let session_id = session.next_session_id.fetch_add(1, Ordering::Relaxed);

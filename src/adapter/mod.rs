@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -69,6 +69,14 @@ pub trait Outbound: Send + Sync {
             format!("{}: UDP relay not supported", self.kind()),
         ))
     }
+
+    /// Whether this outbound can carry UDP (Go's `SupportUDP`). The
+    /// strategy runtime uses it to build the UDP pool; the default is
+    /// false — only the protocols that override `connect_udp` return
+    /// true.
+    fn supports_udp(&self) -> bool {
+        false
+    }
 }
 
 pub struct DirectOutbound {
@@ -101,7 +109,7 @@ impl Outbound for DirectOutbound {
     fn kind(&self) -> &str { "Direct" }
     async fn connect(&self, target: &TargetAddr) -> io::Result<BoxedStream> {
         let mut last_error = None;
-        for addr in target.resolve_all().await? {
+        for addr in target.resolve_all_with("direct").await? {
             match crate::net::connect_tcp(addr).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last_error = Some(e),
@@ -112,9 +120,13 @@ impl Outbound for DirectOutbound {
         }))
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(&self, target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         let mut last_error = None;
-        for addr in target.resolve_all().await? {
+        for addr in target.resolve_all_with("direct").await? {
             let socket = if addr.is_ipv4() {
                 tokio::net::UdpSocket::bind("0.0.0.0:0").await
             } else {
@@ -209,6 +221,9 @@ pub struct GroupState {
     pub icon: Option<String>,
     pub members: Vec<String>,
     pub url: Option<String>,
+    /// Built with `include-all: true`: provider nodes join at engine
+    /// build, like GLOBAL's members do.
+    pub include_all: bool,
     /// Selected index for `select`; rolling counter for `load-balance`.
     cursor: AtomicUsize,
     /// Whether an explicit selection (from the App's selected-map or a
@@ -290,6 +305,12 @@ pub struct OutboundManager {
     /// proxy name -> the proxy its TCP dials are chained through
     /// (mihomo's `dialer-proxy`). Resolved to concrete nodes at dial time.
     pub dialer_proxies: HashMap<String, String>,
+    /// Live strategy runtimes by group name (D2 step f): a group with a
+    /// runtime here has its selection driven by the strategy refresh,
+    /// not by the machine or the App's stored selection.
+    pub strategies: RwLock<HashMap<String, Arc<Mutex<crate::mobile::rcx_strategy_rt::StrategyRuntime>>>>,
+    /// The last resolve's reports, for status().
+    pub strategy_issues: RwLock<HashMap<String, crate::mobile::rcx_strategy_rt::StrategyReport>>,
 }
 
 pub fn build_outbound(def: &ProxyDef) -> Arc<dyn Outbound> {
@@ -616,16 +637,27 @@ impl OutboundManager {
             icon: None,
             members: global_members,
             url: None,
+            include_all: false,
             cursor: AtomicUsize::new(0),
             explicit: AtomicBool::new(false),
         });
         for g in &config.proxy_groups {
+            let mut members = g.proxies.clone();
+            if g.include_all {
+                // mihomo's include-all: every proxy in the config.
+                for p in &config.proxies {
+                    if !members.contains(&p.name) {
+                        members.push(p.name.clone());
+                    }
+                }
+            }
             groups.insert(g.name.clone(), GroupState {
                 name: g.name.clone(),
                 kind: g.kind.clone(),
                 icon: g.icon.clone(),
-                members: g.proxies.clone(),
+                members,
                 url: g.url.clone(),
+                include_all: g.include_all,
                 cursor: AtomicUsize::new(0),
                 explicit: AtomicBool::new(false),
             });
@@ -663,7 +695,13 @@ impl OutboundManager {
             }
         }
 
-        Self { outbounds, groups, dialer_proxies }
+        Self {
+            outbounds,
+            groups,
+            dialer_proxies,
+            strategies: RwLock::new(HashMap::new()),
+            strategy_issues: RwLock::new(HashMap::new()),
+        }
     }
 
     /// Register a dialer-proxy link for a node added after construction
@@ -734,6 +772,28 @@ impl OutboundManager {
     /// selected member may itself be a group (the rule chain), so keep
     /// following the chain until an outbound is reached, like mihomo.
     pub async fn resolve(&self, name: &str) -> String {
+        self.resolve_detailed(name, None, None, false, true).await.0
+    }
+
+    /// Like `resolve`, but strategy groups pick through their live
+    /// runtime (a per-connection pick; `touch` advances rotating
+    /// sequences) and the (group, member) picks are returned so the
+    /// caller can note dial results against them. `target` is the
+    /// destination for sticky picks, `src_ip` the source address when
+    /// the dial path knows it (sticky-session). `udp` selects the UDP
+    /// pool. Picks are only reported for hops the dial actually
+    /// attempts: an early stop (empty pool, no valid candidates)
+    /// returns none.
+    pub async fn resolve_detailed(
+        &self,
+        name: &str,
+        target: Option<&TargetAddr>,
+        src_ip: Option<&str>,
+        udp: bool,
+        touch: bool,
+    ) -> (String, Vec<(String, String)>) {
+        let mut picks: Vec<(String, String)> = Vec::new();
+        let target_str = target.map(|t| t.address());
         let mut current = name.to_string();
         for step in 0..16 {
             let Some(group) = self.groups.get(&current) else {
@@ -746,7 +806,7 @@ impl OutboundManager {
                         step, current, self.outbounds.contains_key(&current)
                     ));
                 }
-                return current;
+                return (current, picks);
             };
             let candidates: Vec<String> = group.members.iter()
                 .filter(|m| self.outbounds.contains_key(*m) || self.groups.contains_key(*m))
@@ -761,34 +821,28 @@ impl OutboundManager {
                         step, current, group.kind, group.members
                     ));
                 }
-                return "DIRECT".to_string();
+                return ("DIRECT".to_string(), Vec::new());
             }
 
-            // Never block the data path on health probes: probing every
-            // candidate (hundreds of nodes at up to 800ms each) stalled every
-            // connection for minutes. Use the current selection, which the
-            // App's delay tests keep up to date.
-            let next = match group.kind.as_str() {
-                "load-balance" => {
-                    let i = group.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
-                    candidates[i].clone()
+            // A live strategy runtime picks the member; a stale pick
+            // (no longer a member) falls back to the stored selection.
+            // An empty pool stops the walk here — the group name is not
+            // a concrete proxy, so connect fails with "no such proxy"
+            // instead of silently routing elsewhere (Go's
+            // errStrategyEmpty).
+            let next = if let Some(picked) = crate::mobile::rcx_strategy_rt::pick_for_group(
+                self, &current, target_str.as_deref(), src_ip, udp, touch,
+            ) {
+                if candidates.contains(&picked) {
+                    picks.push((current.clone(), picked.clone()));
+                    picked
+                } else {
+                    self.stored_next(group, &candidates)
                 }
-                _ => {
-                    let chosen = group.selected();
-                    // If the stored selection isn't a valid candidate (e.g. an
-                    // emoji name whose variation selector changed between the
-                    // config and the selected-map), fall back to the first real
-                    // proxy, never DIRECT/REJECT — otherwise every connection
-                    // silently goes straight out.
-                    match chosen.filter(|name| candidates.contains(name)) {
-                        Some(name) => name,
-                        None => candidates
-                            .iter()
-                            .find(|m| *m != "DIRECT" && *m != "REJECT")
-                            .cloned()
-                            .unwrap_or_else(|| candidates[0].clone()),
-                    }
-                }
+            } else if crate::mobile::rcx_strategy_rt::has_live_strategy(self, &current) {
+                return (current, Vec::new());
+            } else {
+                self.stored_next(group, &candidates)
             };
             {
                 static RESOLVE_DIAG: std::sync::atomic::AtomicUsize =
@@ -801,11 +855,43 @@ impl OutboundManager {
                 }
             }
             if next == current {
-                return current;
+                return (current, picks);
             }
             current = next;
         }
-        current
+        (current, picks)
+    }
+
+    /// The stored-selection hop for a group (load-balance rotates the
+    /// cursor, everything else uses the stored selection with a
+    /// first-real-proxy fallback).
+    fn stored_next(&self, group: &GroupState, candidates: &[String]) -> String {
+        // Never block the data path on health probes: probing every
+        // candidate (hundreds of nodes at up to 800ms each) stalled every
+        // connection for minutes. Use the current selection, which the
+        // App's delay tests keep up to date.
+        match group.kind.as_str() {
+            "load-balance" => {
+                let i = group.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                candidates[i].clone()
+            }
+            _ => {
+                let chosen = group.selected();
+                // If the stored selection isn't a valid candidate (e.g. an
+                // emoji name whose variation selector changed between the
+                // config and the selected-map), fall back to the first real
+                // proxy, never DIRECT/REJECT — otherwise every connection
+                // silently goes straight out.
+                match chosen.filter(|name| candidates.contains(name)) {
+                    Some(name) => name,
+                    None => candidates
+                        .iter()
+                        .find(|m| *m != "DIRECT" && *m != "REJECT")
+                        .cloned()
+                        .unwrap_or_else(|| candidates[0].clone()),
+                }
+            }
+        }
     }
 
     /// Same as `resolve`, but avoids concrete nodes in `skip`. Used for
@@ -813,13 +899,31 @@ impl OutboundManager {
     /// this destination is skipped on the next connection. If every member
     /// is skipped, fall back to the ordinary selection rather than DIRECT.
     pub async fn resolve_skipping(&self, name: &str, skip: &[String]) -> String {
+        self.resolve_skipping_detailed(name, skip, None, None, false, true).await.0
+    }
+
+    /// Like `resolve_skipping`, but strategy groups pick through their
+    /// live runtime and the picks are returned for dial-result noting.
+    /// A strategy pick that is itself skipped falls back to the stored
+    /// selection (the runtime has no skip-aware pick).
+    pub async fn resolve_skipping_detailed(
+        &self,
+        name: &str,
+        skip: &[String],
+        target: Option<&TargetAddr>,
+        src_ip: Option<&str>,
+        udp: bool,
+        touch: bool,
+    ) -> (String, Vec<(String, String)>) {
         if skip.is_empty() {
-            return self.resolve(name).await;
+            return self.resolve_detailed(name, target, src_ip, udp, touch).await;
         }
+        let mut picks: Vec<(String, String)> = Vec::new();
+        let target_str = target.map(|t| t.address());
         let mut current = name.to_string();
         for _ in 0..16 {
             let Some(group) = self.groups.get(&current) else {
-                return current;
+                return (current, picks);
             };
             let candidates: Vec<String> = group.members.iter()
                 .filter(|m| self.outbounds.contains_key(*m) || self.groups.contains_key(*m))
@@ -827,22 +931,38 @@ impl OutboundManager {
                 .cloned()
                 .collect();
             if candidates.is_empty() {
-                return self.resolve(name).await;
+                return self.resolve_detailed(name, target, src_ip, udp, touch).await;
             }
-            let preferred = group.selected().filter(|s| candidates.contains(s));
-            let next = preferred.unwrap_or_else(|| {
-                candidates
-                    .iter()
-                    .find(|m| *m != "DIRECT" && *m != "REJECT")
-                    .cloned()
-                    .unwrap_or_else(|| candidates[0].clone())
-            });
+            let stored = || {
+                let preferred = group.selected().filter(|s| candidates.contains(s));
+                preferred.unwrap_or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|m| *m != "DIRECT" && *m != "REJECT")
+                        .cloned()
+                        .unwrap_or_else(|| candidates[0].clone())
+                })
+            };
+            let next = if let Some(picked) = crate::mobile::rcx_strategy_rt::pick_for_group(
+                self, &current, target_str.as_deref(), src_ip, udp, touch,
+            ) {
+                if candidates.contains(&picked) {
+                    picks.push((current.clone(), picked.clone()));
+                    picked
+                } else {
+                    stored()
+                }
+            } else if crate::mobile::rcx_strategy_rt::has_live_strategy(self, &current) {
+                return (current, Vec::new());
+            } else {
+                stored()
+            };
             if next == current {
-                return current;
+                return (current, picks);
             }
             current = next;
         }
-        current
+        (current, picks)
     }
 
     pub fn outbound(&self, name: &str) -> Option<Arc<dyn Outbound>> {
@@ -879,8 +999,71 @@ impl OutboundManager {
         items
     }
 
+    /// Move only the stored cursor, without dirty-marking or pinning.
+    /// Used by the strategy refresh, which reports its own changes.
+    pub(crate) fn set_selected_internal(&self, group: &str, member: &str) -> bool {
+        self.groups
+            .get(group)
+            .map(|g| g.set_selected(member))
+            .unwrap_or(false)
+    }
+
+    /// Manual selection (Go's `scriptedSelector.Set`): for a strategy
+    /// group the member must be in the eligible pool, else the call
+    /// refuses; a successful set also pins the member, so the runtime
+    /// keeps picking it until the pin is cleared. Non-strategy groups
+    /// behave as before.
     pub fn set_selection(&self, group: &str, member: &str) -> bool {
-        self.groups.get(group).map(|g| g.set_selected(member)).unwrap_or(false)
+        if crate::mobile::rcx_strategy_rt::has_live_strategy(self, group)
+            && !crate::mobile::rcx_strategy_rt::is_eligible(self, group, member)
+        {
+            return false;
+        }
+        let changed = self.set_selected_internal(group, member);
+        if crate::mobile::rcx_strategy_rt::has_live_strategy(self, group) {
+            crate::mobile::rcx_strategy_rt::set_pin(self, group, Some(member.to_string()));
+            crate::mobile::rcx_strategy_rt::refresh_group(
+                self,
+                group,
+                crate::mobile::rcx_strategy_rt::now_ms(),
+            );
+        }
+        // Every selection change moves the `now` the rcxStatus push reports,
+        // so the auto-route page must be told (Go sets statusDirty on the
+        // same transitions). One atomic store; no-op when nothing changed.
+        if changed {
+            crate::mobile::rcx::mark_dirty();
+        }
+        changed
+    }
+
+    /// Forced selection (Go's `scriptedSelector.ForceSet`): the App's
+    /// stored selected-map at config load. Sets the cursor
+    /// unconditionally and pins the member for a strategy group (an
+    /// empty member clears the pin).
+    pub fn force_selection(&self, group: &str, member: &str) -> bool {
+        let changed = if member.is_empty() {
+            false
+        } else {
+            self.set_selected_internal(group, member)
+        };
+        if crate::mobile::rcx_strategy_rt::has_live_strategy(self, group) {
+            let pin = if member.is_empty() {
+                None
+            } else {
+                Some(member.to_string())
+            };
+            crate::mobile::rcx_strategy_rt::set_pin(self, group, pin);
+            crate::mobile::rcx_strategy_rt::refresh_group(
+                self,
+                group,
+                crate::mobile::rcx_strategy_rt::now_ms(),
+            );
+        }
+        if changed {
+            crate::mobile::rcx::mark_dirty();
+        }
+        changed
     }
 }
 

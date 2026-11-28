@@ -455,6 +455,10 @@ impl Outbound for VlessOutbound {
         Ok(Box::new(VlessStream::new(stream)))
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(
         &self,
         target: &TargetAddr,

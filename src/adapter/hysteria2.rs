@@ -328,6 +328,10 @@ impl Outbound for Hysteria2Outbound {
         }
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(&self, target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         let session = self.session().await?;
         if !session.udp_enabled {

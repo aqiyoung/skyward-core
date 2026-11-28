@@ -165,6 +165,18 @@ impl Engine {
                 outbounds.set_group_members(&g.name, members);
             }
         }
+        // Route groups (include-all) also gain the provider nodes, like
+        // GLOBAL does — the config-time expansion only saw file proxies.
+        let provider_names: Vec<String> = provider_nodes.iter().map(|(n, _)| n.clone()).collect();
+        for g in outbounds.groups.values_mut() {
+            if g.include_all {
+                for n in &provider_names {
+                    if !g.members.contains(n) {
+                        g.members.push(n.clone());
+                    }
+                }
+            }
+        }
         if let Some(global) = outbounds.groups.get_mut("GLOBAL") {
             global.members.extend(provider_nodes.into_iter().map(|(name, _)| name));
         }
@@ -270,7 +282,10 @@ impl Engine {
     /// connected stream to bridge bytes into.
     pub async fn dial(&self, target: &TargetAddr) -> io::Result<BoxedStream> {
         let rule_target = self.decide(target).await;
-        let final_name = self.outbounds.resolve(&rule_target).await;
+        let (final_name, picks) = self
+            .outbounds
+            .resolve_detailed(&rule_target, Some(target), None, false, true)
+            .await;
         dial_diag(format!(
             "dial {} -> rule={} outbound={}",
             target.address(),
@@ -290,8 +305,24 @@ impl Engine {
             );
         }
         match self.outbounds.connect_named(&final_name, target).await {
-            Ok(stream) => Ok(stream),
+            Ok(stream) => {
+                crate::mobile::rcx_strategy_rt::note_picks(
+                    &self.outbounds,
+                    &picks,
+                    false,
+                    false,
+                    crate::mobile::rcx_strategy_rt::now_ms(),
+                );
+                Ok(stream)
+            }
             Err(e) => {
+                crate::mobile::rcx_strategy_rt::note_picks(
+                    &self.outbounds,
+                    &picks,
+                    true,
+                    false,
+                    crate::mobile::rcx_strategy_rt::now_ms(),
+                );
                 dial_diag(format!(
                     "dial {} via {} FAILED: {}",
                     target.address(),
@@ -320,7 +351,10 @@ impl Engine {
         let mut skipped: Vec<String> = crate::tunnel::failed_nodes_for(&key);
         let mut last_error = None;
         for _ in 0..8 {
-            let final_name = self.outbounds.resolve_skipping(&rule_target, &skipped).await;
+            let (final_name, picks) = self
+                .outbounds
+                .resolve_skipping_detailed(&rule_target, &skipped, Some(target), None, true, true)
+                .await;
             dial_diag(format!(
                 "dial_udp {} -> rule={} outbound={}",
                 target.address(),
@@ -343,7 +377,16 @@ impl Engine {
                 ));
             }
             match self.outbounds.connect_udp_named(&final_name, target).await {
-                Ok(conn) => return Ok((conn, rule_target, final_name)),
+                Ok(conn) => {
+                    crate::mobile::rcx_strategy_rt::note_picks(
+                        &self.outbounds,
+                        &picks,
+                        false,
+                        true,
+                        crate::mobile::rcx_strategy_rt::now_ms(),
+                    );
+                    return Ok((conn, rule_target, final_name));
+                }
                 Err(e) => {
                     dial_diag(format!(
                         "dial_udp {} via {} FAILED: {}",
@@ -351,6 +394,13 @@ impl Engine {
                         final_name,
                         e
                     ));
+                    crate::mobile::rcx_strategy_rt::note_picks(
+                        &self.outbounds,
+                        &picks,
+                        true,
+                        true,
+                        crate::mobile::rcx_strategy_rt::now_ms(),
+                    );
                     crate::tunnel::note_failure(&key, &final_name);
                     skipped.push(final_name.clone());
                     if skipped.len() >= self.outbounds.groups.len().max(2) {
@@ -367,15 +417,33 @@ impl Engine {
 
     /// Dial a target through a specific outbound/group name (used by delay tests).
     pub async fn dial_named(&self, name: &str, target: &TargetAddr) -> io::Result<BoxedStream> {
-        let final_name = self.outbounds.resolve(name).await;
-        self.outbounds.connect_named(&final_name, target).await
+        let (final_name, picks) = self
+            .outbounds
+            .resolve_detailed(name, Some(target), None, false, true)
+            .await;
+        let res = self.outbounds.connect_named(&final_name, target).await;
+        crate::mobile::rcx_strategy_rt::note_picks(
+            &self.outbounds,
+            &picks,
+            res.is_err(),
+            false,
+            crate::mobile::rcx_strategy_rt::now_ms(),
+        );
+        res
     }
 
     /// Drive a single inbound connection to completion. `prefix` carries bytes
     /// already consumed from the inbound during handshakes (e.g. an HTTP head).
     pub async fn handle(&self, target: TargetAddr, inbound: TcpStream, prefix: &[u8]) -> io::Result<()> {
+        // The peer address is the only source IP the kernel ever sees:
+        // sticky-session picks hash it, and the tracker records it.
+        let peer = inbound.peer_addr().ok();
+        let src_ip = peer.as_ref().map(|a| a.ip().to_string());
         let rule_target = self.decide(&target).await;
-        let final_name = self.outbounds.resolve(&rule_target).await;
+        let (final_name, picks) = self
+            .outbounds
+            .resolve_detailed(&rule_target, Some(&target), src_ip.as_deref(), false, true)
+            .await;
         if self.is_reject(&final_name) {
             // The dial below fails at once and this tracker entry dies
             // within milliseconds, far below the history sampler's 1 s
@@ -397,10 +465,7 @@ impl Engine {
             "establish"
         );
 
-        let source = inbound
-            .peer_addr()
-            .ok()
-            .map(|addr| (addr.ip().to_string(), addr.port()));
+        let source = peer.map(|addr| (addr.ip().to_string(), addr.port()));
         let (connection, up_counter, down_counter) = self.connections
             .add(&target, &rule_target, "", vec![final_name.clone(), rule_target.clone()], Network::Tcp, source, None)
             .await;
@@ -408,6 +473,13 @@ impl Engine {
         let relay = async {
                 match self.outbounds.connect_named(&final_name, &target).await {
                     Err(e) => {
+                        crate::mobile::rcx_strategy_rt::note_picks(
+                            &self.outbounds,
+                            &picks,
+                            true,
+                            false,
+                            crate::mobile::rcx_strategy_rt::now_ms(),
+                        );
                         dial_diag(format!(
                             "dial {} via {} FAILED: {}",
                             target.address(),
@@ -417,6 +489,13 @@ impl Engine {
                         Err(e)
                     }
                     Ok(mut remote) => {
+                        crate::mobile::rcx_strategy_rt::note_picks(
+                            &self.outbounds,
+                            &picks,
+                            false,
+                            false,
+                            crate::mobile::rcx_strategy_rt::now_ms(),
+                        );
                         if !prefix.is_empty() {
                             remote.write_all(prefix).await?;
                         }

@@ -607,7 +607,11 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
             // Per-site failover: skip nodes that died before any bytes came
             // back for this destination on a previous connection.
             let failed = crate::tunnel::failed_nodes_for(&target.address());
-            let final_name = engine.outbounds.resolve_skipping(&rule, &failed).await;
+            let src_ip = key.client_ip.to_string();
+            let (final_name, picks) = engine
+                .outbounds
+                .resolve_skipping_detailed(&rule, &failed, Some(&target), Some(&src_ip), false, true)
+                .await;
             if engine
                 .outbounds
                 .outbound(&final_name)
@@ -646,11 +650,25 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                     match result {
                         Ok(Ok(s)) => {
                             flow_diag(format!("flow {} connected via {}", addr, final_name));
+                            crate::mobile::rcx_strategy_rt::note_picks(
+                                &engine.outbounds,
+                                &picks,
+                                false,
+                                false,
+                                crate::mobile::rcx_strategy_rt::now_ms(),
+                            );
                             s
                         }
                         Ok(Err(e)) => {
                             tracing::warn!("TUN flow {} dial failed: {}", addr, e);
                             diag(format!("flow {} dial failed: {}", addr, e));
+                            crate::mobile::rcx_strategy_rt::note_picks(
+                                &engine.outbounds,
+                                &picks,
+                                true,
+                                false,
+                                crate::mobile::rcx_strategy_rt::now_ms(),
+                            );
                             crate::tunnel::note_failure(&addr, &final_name);
                             // The manager resets the flow so the app fails
                             // fast instead of hanging on a dead connection.
@@ -660,6 +678,13 @@ impl<T: Read + Write + Send + 'static> TcpManager<T> {
                         }
                         Err(_) => {
                             diag(format!("flow {} dial timed out", addr));
+                            crate::mobile::rcx_strategy_rt::note_picks(
+                                &engine.outbounds,
+                                &picks,
+                                true,
+                                false,
+                                crate::mobile::rcx_strategy_rt::now_ms(),
+                            );
                             crate::tunnel::note_failure(&addr, &final_name);
                             relay_failed.store(true, Ordering::Relaxed);
                             done.store(true, Ordering::Relaxed);

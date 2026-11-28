@@ -67,7 +67,36 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<BoxedStream> {
 /// IP answers. Using a protected socket (instead of the system resolver) is
 /// what breaks the loop that otherwise sends the core's own lookups into the
 /// VPN it is hosting.
-pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+/// A DNS answer with its response code, so the DNS page can show NXDOMAIN
+/// and friends instead of only the addresses.
+pub struct DnsAnswer {
+    pub addrs: Vec<IpAddr>,
+    pub rcode: String,
+}
+
+fn rcode_name(code: u8) -> &'static str {
+    match code {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        _ => "RCODE",
+    }
+}
+
+/// Flags are bytes 2-3; the low nibble is the response code, readable even
+/// when the answer section is empty (NXDOMAIN) or malformed.
+fn response_rcode(packet: &[u8]) -> String {
+    if packet.len() >= 4 {
+        rcode_name(packet[3] & 0x0f).to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result<DnsAnswer> {
     let socket = if server.is_ipv4() {
         UdpSocket::bind(("0.0.0.0", 0)).await?
     } else {
@@ -83,9 +112,10 @@ pub async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> io::Result
     let n = tokio::time::timeout(Duration::from_secs(4), socket.recv(&mut buf))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns query timed out"))??;
-    parse_response(&buf[..n]).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "no usable DNS answer")
-    })
+    let packet = &buf[..n];
+    let rcode = response_rcode(packet);
+    let addrs = parse_response(packet).unwrap_or_default();
+    Ok(DnsAnswer { addrs, rcode })
 }
 
 fn build_query(name: &str, qtype: u16) -> Vec<u8> {
@@ -275,5 +305,26 @@ mod tests {
         assert_eq!(skip_name(&q, 0), Some(5));
         q.push(7);
         assert_eq!(skip_name(&q, 0), Some(5));
+    }
+
+    #[test]
+    fn response_rcode_reads_the_flags_nibble() {
+        // NOERROR with an answer, NXDOMAIN with none, and a short packet.
+        assert_eq!(response_rcode(&[0, 0, 0x81, 0x80]), "NOERROR");
+        assert_eq!(response_rcode(&[0, 0, 0x81, 0x83]), "NXDOMAIN");
+        assert_eq!(response_rcode(&[0, 0, 0x81, 0x82]), "SERVFAIL");
+        assert_eq!(response_rcode(&[0, 0]), "");
+    }
+
+    #[test]
+    fn nxdomain_packet_parses_to_no_addresses() {
+        // Header only: QDCOUNT=1, ANCOUNT=0, RCODE=3, then the question.
+        let mut p = vec![
+            0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0,
+        ];
+        p.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+        p.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(response_rcode(&p), "NXDOMAIN");
+        assert!(parse_response(&p).is_none());
     }
 }

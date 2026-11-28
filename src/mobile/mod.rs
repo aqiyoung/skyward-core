@@ -22,7 +22,19 @@ pub mod country_table;
 pub mod log_bridge;
 pub mod profile_base;
 pub mod rcx;
+pub mod rcx_cond;
+pub mod rcx_decide;
+pub mod rcx_identity;
+pub mod rcx_evidence;
+pub mod rcx_policy;
+pub mod rcx_machine;
+pub mod rcx_probe;
+pub mod rcx_profile;
+pub mod rcx_routes;
+pub mod rcx_scenario;
+pub mod rcx_strategy_rt;
 pub mod rule_sets;
+pub mod service_check;
 pub mod share_links;
 pub mod strategy;
 pub mod traffic_history;
@@ -143,7 +155,7 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "changeProxy" => handle_change_proxy(&call),
         "asyncTestDelay" => handle_test_delay(&call),
         "probe" => handle_probe(&call),
-        "serviceCheck" => handle_service_check(&call),
+        "serviceCheck" => service_check::handle_service_check(&call),
         "outboundIp" => handle_outbound_ip(&call),
         "getMemoryStats" => handle_memory_stats(&call),
         "validateProxies" => handle_validate_proxies(&call),
@@ -187,11 +199,21 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
             ok(&call.id, block_on(rcx::set_policy(args)).unwrap_or_else(|_| rcx::status_sync()))
         }
         "rcxHints" => ok(&call.id, rcx::hints(&call.arguments)),
-        "rcxExplain" => ok(&call.id, rcx::explain(call.arguments.as_str().unwrap_or(""))),
+        // Unknown group/action surfaces as a method error (Go's
+        // `rcx_error` wrapping); the App swallows it to a null
+        // explanation / a status refresh. Never answer a fake hold.
+        "rcxExplain" => match rcx::explain(call.arguments.as_str().unwrap_or("")) {
+            Ok(v) => ok(&call.id, v),
+            Err(e) => err(&call.id, "rcx_error", e),
+        },
         "rcxJournal" => ok(&call.id, rcx::journal(&call.arguments)),
         "rcxAction" => {
             let args = call.arguments.clone();
-            ok(&call.id, block_on(rcx::action(args)).unwrap_or_else(|_| json!({"decision":{"action":"hold","reason":{"code":""}}})))
+            match block_on(rcx::action(args)) {
+                Ok(Ok(v)) => ok(&call.id, v),
+                Ok(Err(e)) => err(&call.id, "rcx_error", e),
+                Err(e) => err(&call.id, "rcx_error", e),
+            }
         }
         "rcxProfiles" => ok(&call.id, rcx::profiles()),
         "rcxStudio" => {
@@ -570,6 +592,8 @@ static ROUTE_REPORTED: std::sync::Mutex<Option<(serde_json::Map<String, Value>, 
     std::sync::Mutex::new(None);
 static ROUTE_WATCH_CANCEL: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>> =
     std::sync::Mutex::new(None);
+static RCX_WATCH_CANCEL: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>> =
+    std::sync::Mutex::new(None);
 
 /// Task handles for the HTTP/SOCKS/mixed inbound listeners opened for the
 /// App's system-proxy mode. Kept so stopListener can close the ports.
@@ -663,6 +687,54 @@ fn start_route_watch() {
 
 fn stop_route_watch() {
     if let Some(cancel) = ROUTE_WATCH_CANCEL.lock().unwrap().take() {
+        cancel.notify_one();
+    }
+}
+
+/// Publish rcxStatus every 500 ms while an engine is running, mirroring
+/// Go's `publishInterval` (core/rcx/engine.go). The App only pulls a status
+/// on connect/push/action; without these pushes the auto-route page never
+/// moves on its own. Skipped while no engine is installed, so a failed
+/// config load does not spam the App with empty statuses.
+fn start_rcx_watch() {
+    stop_rcx_watch();
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    *RCX_WATCH_CANCEL.lock().unwrap() = Some(cancel.clone());
+    let Some(rt) = crate::jni::tokio_runtime() else {
+        crate::jni::emit_log_event("[rust-core] rcx watch not started: no tokio runtime");
+        return;
+    };
+    rt.spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+        ticker.tick().await; // the first tick fires immediately
+        // Go publishes the first dirty status at once, then only on change
+        // and at most every 500 ms (engine.go:184): the first tick here is
+        // the immediate publish, later ticks need the dirty flag.
+        let mut first = true;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = cancel.notified() => return,
+            }
+            // One machine tick per loop: sync + settle + save gate; the
+            // tick returns whether a status publish is due.
+            let dirty = first || crate::mobile::rcx::tick().await;
+            first = false;
+            if !dirty {
+                continue;
+            }
+            let status = crate::mobile::rcx::status().await;
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                crate::jni::emit_event_json(
+                    &json!({ "type": "rcxStatus", "data": status }).to_string(),
+                );
+            }
+        }
+    });
+}
+
+fn stop_rcx_watch() {
+    if let Some(cancel) = RCX_WATCH_CANCEL.lock().unwrap().take() {
         cancel.notify_one();
     }
 }
@@ -902,26 +974,6 @@ async fn measure_delay(
     }
 }
 
-/// URL each service check probes. The set matches the Go kernel's checkers.
-fn service_check_url(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "google" => "https://www.google.com/generate_204",
-        "github" => "https://github.com/",
-        "youtube" => "https://www.youtube.com/generate_204",
-        "chatgpt" => "https://chat.openai.com/",
-        "claude" => "https://claude.ai/",
-        "gemini" => "https://gemini.google.com/app",
-        "netflix" => "https://www.netflix.com/",
-        "disney-plus" => "https://www.disneyplus.com/",
-        "prime-video" => "https://www.primevideo.com/",
-        "spotify" => "https://www.spotify.com/",
-        "tiktok" => "https://www.tiktok.com/",
-        "discord" => "https://discord.com/",
-        "bilibili" => "https://www.bilibili.com/",
-        _ => return None,
-    })
-}
-
 enum ProbeError {
     Timeout,
     Other,
@@ -952,127 +1004,6 @@ fn probe_diag(message: &str) {
     if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         crate::jni::emit_log_event(&format!("[rust-core] probe: {}", message));
     }
-}
-
-/// A reachability probe for one service. Region-specific parsing is not
-/// implemented; availability is reported from the HTTP status.
-async fn service_probe(
-    engine: &std::sync::Arc<crate::tunnel::Engine>,
-    proxy_name: &str,
-    url: &str,
-    timeout_ms: i64,
-) -> Result<(), ProbeError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (scheme, rest) = url.split_once("://").ok_or(ProbeError::Other)?;
-    let use_tls = scheme == "https";
-    let authority = rest.split('/').next().ok_or(ProbeError::Other)?;
-    let host = authority.split(':').next().ok_or(ProbeError::Other)?;
-    let port = authority
-        .split(':')
-        .nth(1)
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(if use_tls { 443 } else { 80 });
-    let target = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => crate::common::TargetAddr::Ip(ip, port),
-        Err(_) => crate::common::TargetAddr::Domain(host.to_string(), port),
-    };
-    let path = format!("/{}", rest.split_once('/').map(|(_, p)| p).unwrap_or(""));
-    let timeout = std::time::Duration::from_millis(timeout_ms as u64);
-
-    let stream = if proxy_name.is_empty() {
-        timed(timeout, "dial", engine.dial(&target)).await?
-    } else {
-        timed(timeout, "dial_named", engine.dial_named(proxy_name, &target)).await?
-    };
-    let mut stream = if use_tls {
-        timed(timeout, "target_tls", crate::adapter::tls::connect_tls_http1(host, stream, false)).await?
-    } else {
-        stream
-    };
-
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
-        path, authority
-    );
-    timed(timeout, "request", stream.write_all(request.as_bytes())).await?;
-    // A single read may return a partial status line or an interim 1xx, so
-    // keep reading until a complete "HTTP/x.y NNN" line is present or the
-    // budget runs out.
-    let mut response = Vec::with_capacity(512);
-    let mut buf = [0u8; 512];
-    let ok = loop {
-        let n = timed(timeout, "read", stream.read(&mut buf)).await?;
-        if n == 0 {
-            break false;
-        }
-        response.extend_from_slice(&buf[..n]);
-        let text = String::from_utf8_lossy(&response);
-        if let Some(line) = text.lines().find(|l| l.starts_with("HTTP/")) {
-            if let Some(code) = line.split_whitespace().nth(1) {
-                break code.starts_with('2') || code.starts_with('3');
-            }
-        }
-        if response.len() > 16 * 1024 {
-            break false;
-        }
-    };
-    if ok {
-        Ok(())
-    } else {
-        probe_diag(&format!(
-            "read: no 2xx/3xx status in {} bytes",
-            response.len()
-        ));
-        Err(ProbeError::Other)
-    }
-}
-
-fn handle_service_check(call: &MethodCall) -> Vec<u8> {
-    #[derive(Deserialize, Default)]
-    struct Params {
-        #[serde(rename = "proxy-name", default)]
-        proxy_name: String,
-        #[serde(default)]
-        names: Vec<String>,
-        timeout: i64,
-    }
-    let params: Params = serde_json::from_value(call.arguments.clone()).unwrap_or_default();
-    let timeout_ms = if params.timeout > 0 { params.timeout } else { 5000 };
-    let proxy_name = params.proxy_name.clone();
-    let names = params.names.clone();
-    let future = async move {
-        let engine = match crate::runtime_state::engine().await {
-            Some(e) => e,
-            None => return Value::Array(Vec::new()),
-        };
-        let (_, version) = route_snapshot().await;
-        let epoch = crate::runtime_state::core_epoch();
-        let mut items = Vec::new();
-        for name in names {
-            let Some(url) = service_check_url(&name) else { continue };
-            let started = std::time::Instant::now();
-            let (status, delay) = match service_probe(&engine, &proxy_name, url, timeout_ms).await {
-                Ok(()) => ("available", started.elapsed().as_millis() as i64),
-                Err(ProbeError::Timeout) => ("timeout", -1i64),
-                Err(ProbeError::Other) => ("unavailable", -1i64),
-            };
-            let checked_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            items.push(json!({
-                "name": name,
-                "status": status,
-                "delay": delay,
-                "chains": Vec::<String>::new(),
-                "checked-at": checked_at,
-                "core-epoch": epoch,
-                "picks-version": version,
-            }));
-        }
-        Value::Array(items)
-    };
-    ok(&call.id, block_on(future).unwrap_or(Value::Array(Vec::new())))
 }
 
 fn handle_get_traffic(call: &MethodCall, total: bool) -> Vec<u8> {
@@ -1492,13 +1423,13 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
                     "[rust-core] setupConfig no-path: applying {}",
                     file
                 ));
-                if let Err(e) = crate::runtime_state::apply_config_from_path(&file).await {
+                if let Err(e) = crate::runtime_state::apply_config_from_path(&file, false).await {
                     return e;
                 }
                 if let Some(engine) = crate::runtime_state::engine().await {
                     let mut applied = 0;
                     for (group, proxy) in selected {
-                        if engine.outbounds.set_selection(&group, &proxy) {
+                        if engine.outbounds.force_selection(&group, &proxy) {
                             applied += 1;
                         }
                     }
@@ -1514,7 +1445,7 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
             match crate::runtime_state::engine().await {
                 Some(engine) => {
                     for (group, proxy) in selected {
-                        engine.outbounds.set_selection(&group, &proxy);
+                        engine.outbounds.force_selection(&group, &proxy);
                     }
                     crate::jni::emit_log_event("[rust-core] setupConfig no-path: kept existing engine");
                 }
@@ -1537,6 +1468,7 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
         // startListener may have been preloaded before the config existed;
         // open the ports now that a config has been applied.
         maybe_open_deferred_listeners();
+        start_rcx_watch();
         return outcome;
     };
 
@@ -1557,15 +1489,19 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
 
     let path_owned = path.to_string();
     let diag_path = path_owned.clone();
+    // A base-merged config is a ready config: scenario routes are
+    // skipped for it (Go's `params.Base != nil` early return).
+    let skip_routes = effective_path.is_some();
     let future = async move {
-        let result = crate::runtime_state::apply_config_from_path(&path_owned).await;
+        let result =
+            crate::runtime_state::apply_config_from_path(&path_owned, skip_routes).await;
         if result.is_ok() {
             if let Some(engine) = crate::runtime_state::engine().await {
                 // Mirror Go's patchSelectGroup after a config load.
                 let mut applied = 0;
                 let mut missing = Vec::new();
                 for (group, proxy) in &selected {
-                    if engine.outbounds.set_selection(group, proxy) {
+                    if engine.outbounds.force_selection(group, proxy) {
                         applied += 1;
                     } else {
                         missing.push(group.clone());
@@ -1622,6 +1558,7 @@ fn handle_setup_config(call: &MethodCall) -> Vec<u8> {
     // config is loaded, open the local proxy ports it asked for so system-
     // proxy traffic (browser / Google apps) is not sent to a dead port.
     maybe_open_deferred_listeners();
+    start_rcx_watch();
     outcome
 }
 
@@ -1646,7 +1583,7 @@ fn handle_update_geo_data(call: &MethodCall) -> Vec<u8> {
                 let path = crate::runtime_state::config_path().await;
                 if let Some(path) = path {
                     let path = path.to_string_lossy().into_owned();
-                    if let Err(e) = crate::runtime_state::apply_config_from_path(&path).await {
+                    if let Err(e) = crate::runtime_state::apply_config_from_path(&path, false).await {
                         crate::jni::emit_log_event(&format!(
                             "[rust-core] updateGeoData reload failed: {}",
                             e
@@ -1670,6 +1607,7 @@ fn handle_update_geo_data(call: &MethodCall) -> Vec<u8> {
         Ok((message, reloaded)) => {
             if reloaded {
                 maybe_open_deferred_listeners();
+                start_rcx_watch();
             }
             ok(&call.id, Value::String(message))
         }
@@ -1701,7 +1639,7 @@ fn handle_quick_setup(call: &MethodCall) -> Vec<u8> {
         match crate::runtime_state::engine().await {
             Some(engine) => {
                 for (group, proxy) in selected {
-                    engine.outbounds.set_selection(&group, &proxy);
+                    engine.outbounds.force_selection(&group, &proxy);
                 }
                 crate::jni::emit_log_event(&format!(
                     "[rust-core] quickSetup: applied {} selection(s), keeping {} proxies / {} groups",
@@ -1727,6 +1665,7 @@ fn handle_quick_setup(call: &MethodCall) -> Vec<u8> {
         Ok(Ok(installed)) => {
             if installed {
                 maybe_open_deferred_listeners();
+                start_rcx_watch();
             }
             ok(&call.id, Value::String(String::new()))
         }
@@ -1829,6 +1768,7 @@ fn shutdown_runtime() {
         stop_listener_tasks();
     }
     stop_route_watch();
+    stop_rcx_watch();
     crate::jni::stop_tun();
     // Close established connections and wake anything waiting on the old
     // engine's close signal.
@@ -2059,22 +1999,35 @@ mod tests {
 
     #[test]
     fn rcx_methods_respond_not_unimplemented() {
+        // `rcx_error` is an implemented method failing honestly (unknown
+        // group / no engine in this test process); only `not_implemented`
+        // means the method is missing.
         for method in [
             "rcxStatus", "rcxSetPolicy", "rcxHints", "rcxExplain",
             "rcxJournal", "rcxAction", "rcxProfiles", "rcxStudio",
         ] {
             let input = format!(r#"{{"id":"x","method":"{}"}}"#, method);
             let r = response(invoke(input.as_bytes()));
-            assert!(
-                r["error"].is_null(),
+            assert_ne!(
+                r["error"]["code"].as_str().unwrap_or(""),
+                "not_implemented",
                 "{} should be implemented: {:?}", method, r["error"]
             );
         }
-        // A manual action returns a decision object the App can parse.
+        // A manual action on a group this test process has no engine for
+        // fails honestly with rcx_error instead of returning a fake
+        // decision (the exact message depends on whether the setupConfig
+        // test already installed a default engine).
         let r = response(invoke(
             br#"{"method":"rcxAction","arguments":{"group":"Proxy","action":"change","node":"n1"}}"#,
         ));
-        assert!(r["result"]["decision"].is_object());
+        assert_eq!(r["error"]["code"], "rcx_error");
+        assert!(
+            r["error"]["message"] == "routing engine is not initialized"
+                || r["error"]["message"] == "not a smart group",
+            "unexpected rcxAction error: {:?}",
+            r["error"]
+        );
     }
 
     #[test]
@@ -2128,6 +2081,51 @@ mod tests {
         assert_eq!(levels.len(), 1);
         assert_eq!(levels[0][0], "US 01");
         assert!(result["errors"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn studio_lint_validates_and_reports_info_and_warnings() {
+        // An invalid level is a parse/validate error with a path, not a
+        // bare YAML message.
+        let r = response(invoke(
+            br#"{"method":"rcxStudio","arguments":{"op":"lint","text":"rcx: 1\nlevel: fancy\n"}}"#,
+        ));
+        let errors = r["result"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["path"], "level");
+        assert!(errors[0]["message"].as_str().unwrap().contains("not simple or advanced"));
+
+        // A valid profile comes back with info (extends/error/consent),
+        // endpoints and usage warnings.
+        let r = response(invoke(
+            br#"{"method":"rcxStudio","arguments":{"op":"lint","text":"rcx: 1\ntitle: T\ntags:\n  fast: 'country = US'\nchecks:\n  alive:\n    http: https://example.com\n"}}"#,
+        ));
+        assert!(r["result"]["errors"].as_array().unwrap().is_empty());
+        let info = &r["result"]["info"];
+        assert_eq!(info["id"], "user/draft");
+        assert_eq!(info["source"], "user");
+        assert_eq!(info["error"], "");
+        assert!(info["consent"].as_array().unwrap().is_empty());
+        let endpoints = r["result"]["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0]["host"], "example.com");
+        let warnings = r["result"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w["code"] == "tag.unused"));
+        assert!(warnings.iter().any(|w| w["code"] == "check.unused"));
+    }
+
+    #[tokio::test]
+    async fn profiles_carry_extends_error_and_consent() {
+        let r = response(invoke(br#"{"method":"rcxProfiles"}"#));
+        let items = r["result"].as_array().unwrap();
+        let from_list = items
+            .iter()
+            .find(|i| i["id"] == "builtin/from-list")
+            .expect("from-list must be listed");
+        assert_eq!(from_list["extends"], "builtin/simple");
+        assert_eq!(from_list["error"], "");
+        assert!(from_list["consent"].as_array().unwrap().is_empty());
+        assert_eq!(from_list["source"], "builtin");
     }
 
     #[tokio::test]

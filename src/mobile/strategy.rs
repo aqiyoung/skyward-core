@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::country_table::{COUNTRY_NAMES, NAME_ALIASES};
 
-const BUILTIN_TARGETS: &[&str] = &[
+pub(crate) const BUILTIN_TARGETS: &[&str] = &[
     "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
 ];
 const PICKS: &[&str] = &[
@@ -20,7 +20,7 @@ const PICKS: &[&str] = &[
 ];
 const MAX_TEXT: usize = 64 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Strategy {
     pub version: i32,
@@ -40,7 +40,7 @@ pub struct StrategyMatch {
     pub countries: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyLevel {
     #[serde(rename = "match", default)]
@@ -52,6 +52,23 @@ pub struct StrategyLevel {
     pub return_after: Option<String>,
     #[serde(rename = "tolerance-ms", default)]
     pub tolerance_ms: Option<i64>,
+}
+
+impl StrategyLevel {
+    /// The level's `return-after` as milliseconds (0 when unset or
+    /// unparseable — Go's `StrategyLevel.ReturnAfter.Duration()`
+    /// likewise defaults to 0 on a bad value).
+    pub fn return_after_millis(&self) -> i64 {
+        self.return_after
+            .as_deref()
+            .and_then(parse_duration_ms)
+            .unwrap_or(0)
+    }
+
+    /// The level's `tolerance-ms` (0 when unset).
+    pub fn tolerance_millis(&self) -> i64 {
+        self.tolerance_ms.unwrap_or(0)
+    }
 }
 
 impl StrategyMatch {
@@ -122,8 +139,17 @@ pub fn parse(text: &str) -> Result<Strategy, String> {
     if text.len() > MAX_TEXT {
         return Err("strategy document is too large".into());
     }
-    let strategy: Strategy =
-        serde_yaml::from_str(text).map_err(|e| format!("invalid strategy: {}", e))?;
+    // Go decodes a second document and requires EOF: more than one
+    // document is an error, not silently the first one.
+    let mut docs = serde_yaml::Deserializer::from_str(text);
+    let Some(first) = docs.next() else {
+        return Err("invalid strategy: empty document".into());
+    };
+    let strategy: Strategy = Strategy::deserialize(first)
+        .map_err(|e| format!("invalid strategy: {}", e))?;
+    if docs.next().is_some() {
+        return Err("strategy must contain one YAML document".into());
+    }
     if strategy.version != 1 {
         return Err("unsupported strategy version".into());
     }
@@ -144,12 +170,17 @@ pub fn parse(text: &str) -> Result<Strategy, String> {
             }
         }
         if let Some(tolerance) = level.tolerance_ms {
-            if !(0..=10_000).contains(&tolerance) {
-                return Err("tolerance-ms must be between 0 and 10000".into());
-            }
-            if level.pick != "latency" {
+            // Go's validate: out of range, or any positive tolerance on a
+            // pick that is not latency. An explicit 0 on another pick is
+            // fine — it means "no tolerance".
+            if !(0..=10_000).contains(&tolerance)
+                || (tolerance > 0 && level.pick != "latency")
+            {
                 return Err("tolerance-ms only applies to latency".into());
             }
+        }
+        if level.weights.len() > 1024 {
+            return Err("weights exceed 1024 entries".into());
         }
         if !level.weights.is_empty()
             && !matches!(level.pick.as_str(), "weighted" | "sticky" | "sticky-session")
@@ -250,7 +281,7 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
-fn member_allowed(group: &str, name: &str, is_direct: bool, level: &StrategyLevel) -> bool {
+pub(crate) fn member_allowed(group: &str, name: &str, is_direct: bool, level: &StrategyLevel) -> bool {
     if name == "DNS" || name == "PASS-RULE" {
         return false;
     }

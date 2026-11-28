@@ -49,7 +49,11 @@ pub async fn set_engine(engine: Arc<Engine>) {
 
 /// Load config from `path`, parse it, and apply. Returns an error string on
 /// failure (matching the Go `withMessage` convention).
-pub async fn apply_config_from_path(path: &str) -> Result<(), String> {
+///
+/// `skip_routes` is Go's `params.Base != nil` early return: a base-merged
+/// config is a ready config with no raw tree to inject scenario routes
+/// into, so the routes are skipped there and the applied state is cleared.
+pub async fn apply_config_from_path(path: &str, skip_routes: bool) -> Result<(), String> {
     let log = |m: &str| {
         tracing::info!("{}", m);
         crate::jni::emit_log_event(&format!("[rust-core] {}", m));
@@ -111,11 +115,59 @@ pub async fn apply_config_from_path(path: &str) -> Result<(), String> {
             }
         }
     }
-    let config = match Config::from_str(&text) {
-        Ok(c) => c,
-        Err(e) => {
-            log(&format!("apply_config: PARSE FAILED: {}", e));
-            return Err(e.to_string());
+    // Scenario routes go in ahead of the profile's own rules (Go's
+    // loadSetupConfig → parseRouted, core/config.go:237-242). The
+    // parse is retried with offending routes dropped; a config that
+    // fails for its own reasons fails as it would without routes.
+    let config = if skip_routes {
+        crate::mobile::rcx::set_applied_routes(Default::default());
+        match Config::from_str(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                log(&format!("apply_config: PARSE FAILED: {}", e));
+                return Err(e.to_string());
+            }
+        }
+    } else {
+        let (routes, key) = crate::mobile::rcx::scenario_routes_for_config();
+        if routes.is_empty() {
+            crate::mobile::rcx::set_applied_routes(Default::default());
+            match Config::from_str(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("apply_config: PARSE FAILED: {}", e));
+                    return Err(e.to_string());
+                }
+            }
+        } else {
+            match crate::mobile::rcx_routes::parse_routed(&text, &routes, &key, |t| {
+                Config::from_str(t).map_err(|e| e.to_string())
+            }) {
+                Ok((cfg, applied)) => {
+                    if !applied.problems.is_empty() {
+                        log(&format!(
+                            "apply_config: scenario routes applied with {} problem(s)",
+                            applied.problems.len()
+                        ));
+                    }
+                    crate::mobile::rcx::set_applied_routes(applied);
+                    cfg
+                }
+                Err(e) => {
+                    // The offered routes are marked applied so the
+                    // engine does not retry a config that cannot be
+                    // built (Go's loadSetupConfig error branch).
+                    crate::mobile::rcx::set_applied_routes(
+                        crate::mobile::rcx_scenario::AppliedRoutes {
+                            applied: true,
+                            key,
+                            ..Default::default()
+                        },
+                    );
+                    log(&format!("apply_config: PARSE FAILED: {}", e));
+                    return Err(e);
+                }
+            }
         }
     };
     log(&format!(

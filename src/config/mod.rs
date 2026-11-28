@@ -267,6 +267,11 @@ pub struct ProxyGroupDef {
     pub icon: Option<String>,
     #[serde(default)]
     pub proxies: Vec<String>,
+    /// `include-all: true` — the group holds every proxy in the
+    /// config (mihomo). Scenario route groups are built this way;
+    /// without the expansion they would be empty select groups.
+    #[serde(rename = "include-all", default)]
+    pub include_all: bool,
     /// Provider names whose proxies should be included as members (`use:`).
     #[serde(rename = "use", default)]
     pub use_providers: Vec<String>,
@@ -476,6 +481,7 @@ impl Config {
                 // its default group glyph for them.
                 icon: None,
                 proxies: members,
+                include_all: false,
                 use_providers: Vec::new(),
                 url: None,
                 interval: None,

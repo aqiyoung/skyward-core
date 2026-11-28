@@ -76,6 +76,10 @@ impl Outbound for TrojanOutbound {
         Ok(stream)
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(
         &self,
         target: &TargetAddr,

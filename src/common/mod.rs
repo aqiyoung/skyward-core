@@ -137,10 +137,19 @@ impl TargetAddr {
     /// All candidate socket addresses, so callers can fall back from e.g. ::1
     /// to 127.0.0.1 when only one address family is actually listening.
     pub async fn resolve_all(&self) -> std::io::Result<Vec<SocketAddr>> {
+        self.resolve_all_with("proxy").await
+    }
+
+    /// Same, with the DNS event's initiator: proxy-server dials say
+    /// "proxy", a direct dial says "direct".
+    pub async fn resolve_all_with(
+        &self,
+        initiator: &'static str,
+    ) -> std::io::Result<Vec<SocketAddr>> {
         match self {
             TargetAddr::Ip(ip, port) => Ok(vec![SocketAddr::new(*ip, *port)]),
             TargetAddr::Domain(host, port) => {
-                let ips = crate::dns::resolve_host(host).await?;
+                let ips = crate::dns::resolve_host_with(host, initiator).await?;
                 if ips.is_empty() {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,

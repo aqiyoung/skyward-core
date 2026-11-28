@@ -506,6 +506,10 @@ impl Outbound for WireguardOutbound {
         ))
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(&self, target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         let state = self.state().await?;
         let target_addr = *target

@@ -18,7 +18,7 @@ fn now_millis() -> u64 {
 }
 
 /// Epoch milliseconds as RFC 3339 UTC, e.g. `2026-11-19T13:34:48.123Z`.
-fn iso8601(millis: u64) -> String {
+pub(crate) fn iso8601(millis: u64) -> String {
     let secs = millis / 1000;
     let ms = millis % 1000;
     let days = (secs / 86400) as i64;
@@ -307,6 +307,31 @@ impl ConnectionTracker {
         let count = entries.len();
         for (_, entry) in entries.drain() {
             entry.cancel.notify_one();
+        }
+        count
+    }
+
+    /// Close the connections currently routed through `group` onto
+    /// `node`: entries whose outbound chain has `group` immediately
+    /// followed by `node`. Synchronous — the RCX failover path calls it
+    /// from the machine's settle step. Returns how many were closed.
+    pub fn close_for(&self, group: &str, node: &str) -> usize {
+        let mut entries = self.entries.write().unwrap();
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|(_, e)| {
+                e.info
+                    .chains
+                    .windows(2)
+                    .any(|w| w[0] == group && w[1] == node)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if let Some(entry) = entries.remove(&id) {
+                entry.cancel.notify_one();
+            }
         }
         count
     }

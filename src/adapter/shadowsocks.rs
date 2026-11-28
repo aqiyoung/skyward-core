@@ -442,6 +442,10 @@ impl Outbound for ShadowsocksOutbound {
         Ok(Box::new(stream))
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     async fn connect_udp(
         &self,
         target: &TargetAddr,
