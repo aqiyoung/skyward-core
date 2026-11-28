@@ -126,7 +126,12 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "coreVersion" => ok(&call.id, Value::String(core_version())),
         "getIsInit" => ok(&call.id, Value::Bool(IS_INIT.load(Ordering::Relaxed))),
         "initClash" => handle_init_clash(&call),
-        "forceGc" => ok(&call.id, Value::Bool(true)),
+        // A developer-only fatal-path test, mirroring Go's dispatch: the
+        // process must die, so abort() — a panic! here would be swallowed
+        // by the JNI catch_unwind guard and the test would silently pass.
+        // No reply is sent, exactly like Go's `go handleCrash(); return`.
+        "crash" => std::process::abort(),
+        "forceGc" => handle_force_gc(&call),
         "shutdown" => {
             IS_INIT.store(false, Ordering::Relaxed);
             shutdown_runtime();
@@ -174,7 +179,7 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "closeConnections" => handle_close_connections(&call),
         "resetConnections" => handle_close_connections(&call),
         "closeConnection" => handle_close_connection(&call),
-        "clearDnsCache" => ok(&call.id, Value::Bool(true)),
+        "clearDnsCache" => handle_clear_dns_cache(&call),
         "getChainReports" => handle_get_chain_reports(&call),
         "rcxStatus" => ok(&call.id, block_on(rcx::status()).unwrap_or_else(|_| rcx::status_sync())),
         "rcxSetPolicy" => {
@@ -1089,7 +1094,45 @@ fn handle_get_traffic(call: &MethodCall, total: bool) -> Vec<u8> {
     ok(&call.id, json!(snap))
 }
 
+fn handle_force_gc(call: &MethodCall) -> Vec<u8> {
+    // Go's forceGc invalidates cached proxy dialers and frees OS memory.
+    // This kernel creates a fresh dialer per connection, so there is no
+    // dialer cache to invalidate; what can be reclaimed is the DNS cache
+    // (both resolvers) and the allocator's free pages.
+    let _ = block_on(async {
+        if let Some(engine) = crate::runtime_state::engine().await {
+            engine.resolver.clear_cache();
+        }
+    });
+    crate::dns::clear_shared_cache();
+    // Bionic (Android) has no malloc_trim; the Linux CI build exercises
+    // the real path.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    crate::jni::emit_log_event("[rust-core] forceGc: DNS caches cleared");
+    ok(&call.id, Value::Bool(true))
+}
+
 fn handle_reset_traffic(call: &MethodCall) -> Vec<u8> {
+    // Go resets the statistic manager's totals; here that is the shared
+    // traffic counters plus the persisted traffic history the dashboard
+    // reads. Live connections keep flowing — only the counters restart.
+    crate::runtime_state::traffic().reset();
+    traffic_history::reset();
+    ok(&call.id, Value::Bool(true))
+}
+
+fn handle_clear_dns_cache(call: &MethodCall) -> Vec<u8> {
+    // A network change clears rather than waits out the TTLs: the
+    // resolver serves an expired entry once more before refreshing it.
+    let _ = block_on(async {
+        if let Some(engine) = crate::runtime_state::engine().await {
+            engine.resolver.clear_cache();
+        }
+    });
+    crate::dns::clear_shared_cache();
     ok(&call.id, Value::Bool(true))
 }
 
@@ -1285,7 +1328,32 @@ fn handle_external_provider(call: &MethodCall) -> Vec<u8> {
 }
 
 fn handle_update_dns(call: &MethodCall) -> Vec<u8> {
-    // DNS reload is a no-op in this slice (the resolver cache is per-engine).
+    // The App passes the device's current DNS servers as one
+    // comma-separated string; empty means "system default". Go updates
+    // the system resolver and flushes its cache; here the live engine's
+    // resolver (and the pre-config fallback) get the same servers, and
+    // both caches are flushed so stale answers do not survive the
+    // network change. Only parseable host[:port]/IP entries take effect;
+    // the resolver's upstreams() already filters the rest, and an empty
+    // list falls back to the public resolvers.
+    let value = call.arguments.as_str().unwrap_or("");
+    let servers: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let _ = block_on({
+        let servers = servers.clone();
+        async move {
+            if let Some(engine) = crate::runtime_state::engine().await {
+                engine.resolver.set_nameservers(servers);
+            }
+        }
+    });
+    let count = servers.len();
+    crate::dns::set_shared_nameservers(servers);
+    crate::jni::emit_log_event(&format!("[rust-core] updateDns: {} server(s)", count));
     ok(&call.id, Value::Bool(true))
 }
 

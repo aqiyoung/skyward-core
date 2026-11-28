@@ -32,6 +32,15 @@ impl TrafficStats {
         }
     }
 
+    /// Zero the totals (resetTraffic). The rate sample is cleared too, so
+    /// the next rate is measured from the reset point instead of diffing
+    /// against pre-reset totals.
+    pub fn reset(&self) {
+        self.upload.store(0, Ordering::Relaxed);
+        self.download.store(0, Ordering::Relaxed);
+        *self.rate_sample.lock().unwrap() = None;
+    }
+
     pub fn rate(&self) -> TrafficSnapshot {
         self.rate_at(Instant::now())
     }
@@ -62,6 +71,19 @@ pub struct TrafficSnapshot {
 }
 
 pub type SharedTraffic = Arc<TrafficStats>;
+
+#[cfg(test)]
+#[test]
+fn traffic_reset_zeroes_totals_and_rate() {
+    let traffic = TrafficStats::default();
+    traffic.add_upload(500);
+    traffic.add_download(700);
+    assert_eq!(traffic.snapshot().up, 500);
+    traffic.reset();
+    assert_eq!(traffic.snapshot().up, 0);
+    assert_eq!(traffic.snapshot().down, 0);
+    assert_eq!(traffic.rate().up, 0);
+}
 
 #[cfg(test)]
 #[test]

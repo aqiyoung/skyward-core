@@ -306,6 +306,20 @@ pub fn sample(snapshot: Vec<ConnectionInfo>) {
     sample_with(snapshot, now_millis());
 }
 
+/// Clear the recorded history (resetTraffic): the dashboard's 7-day view
+/// and the ad-block aggregation start from empty. `last`/`seen` are kept
+/// on purpose — the sampler diffs live connections against them, so
+/// clearing them would re-count every live connection's pre-reset bytes
+/// as a fresh delta.
+pub fn reset() {
+    let mut s = history().lock().unwrap();
+    load_once(&mut s);
+    s.rows.clear();
+    s.revision += 1;
+    s.last_sample_ms = now_millis();
+    save(&s);
+}
+
 /// Answer `getTrafficHistory(since)`: all rows whose revision advanced past
 /// `since`, plus the current revision.
 pub fn read(since: u64) -> Value {
@@ -428,6 +442,33 @@ mod tests {
             .unwrap();
         assert_eq!(row["upload"].as_u64().unwrap(), 250);
         assert_eq!(row["download"].as_u64().unwrap(), 500);
+    }
+
+    #[test]
+    fn reset_clears_rows_but_keeps_sampler_deltas() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_history("reset-clears-rows");
+
+        let base = 1_700_000_000_000i64;
+        sample_with(vec![info("a", "example.com", 100, 200)], base);
+        assert!(!read(0)["rows"].as_array().unwrap().is_empty());
+        let rev_before = read(0)["revision"].as_u64().unwrap();
+
+        reset();
+        let r = read(0);
+        assert!(r["rows"].as_array().unwrap().is_empty());
+        assert!(r["revision"].as_u64().unwrap() > rev_before);
+
+        // The live connection's pre-reset bytes must NOT be re-counted as
+        // a fresh delta: only post-reset traffic appears.
+        sample_with(vec![info("a", "example.com", 150, 260)], base + 1000);
+        let rows = read(rev_before)["rows"].as_array().unwrap().clone();
+        let row = rows
+            .iter()
+            .find(|r| r["host"] == "example.com")
+            .expect("post-reset row");
+        assert_eq!(row["upload"].as_u64().unwrap(), 50);
+        assert_eq!(row["download"].as_u64().unwrap(), 60);
     }
 
     #[test]

@@ -4,12 +4,26 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::DnsConfig;
 
 static SHARED: OnceLock<Resolver> = OnceLock::new();
+
+/// Clear the fallback resolver's cache (used before any config exists).
+pub fn clear_shared_cache() {
+    if let Some(shared) = SHARED.get() {
+        shared.clear_cache();
+    }
+}
+
+/// Point the fallback resolver at these nameservers and flush its cache.
+pub fn set_shared_nameservers(servers: Vec<String>) {
+    SHARED
+        .get_or_init(|| Resolver::new(DnsConfig::default()))
+        .set_nameservers(servers);
+}
 
 /// Accept `host`, `host:port` or a bare IP; reject URLs and other schemes.
 fn parse_upstream(server: &str) -> Option<std::net::SocketAddr> {
@@ -48,8 +62,9 @@ struct Entry {
 pub struct Resolver {
     cache: Arc<Mutex<HashMap<String, Entry>>>,
     ttl: Duration,
-    #[allow(dead_code)]
-    config: DnsConfig,
+    // Behind a lock so updateDns can replace the nameservers on the live
+    // engine's resolver (which is shared behind an Arc, no &mut available).
+    config: Arc<RwLock<DnsConfig>>,
 }
 
 impl Resolver {
@@ -57,8 +72,23 @@ impl Resolver {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
             ttl: Duration::from_secs(60),
-            config,
+            config: Arc::new(RwLock::new(config)),
         }
+    }
+
+    /// Drop every cached answer (clearDnsCache). The next lookup re-queries.
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
+    /// Replace the nameserver list and flush the cache (updateDns). An
+    /// empty list restores the defaults in `upstreams()`.
+    pub fn set_nameservers(&self, servers: Vec<String>) {
+        {
+            let mut config = self.config.write().unwrap();
+            config.nameserver = servers;
+        }
+        self.clear_cache();
     }
 
     pub async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
@@ -116,6 +146,8 @@ impl Resolver {
     fn upstreams(&self) -> Vec<String> {
         let valid: Vec<String> = self
             .config
+            .read()
+            .unwrap()
             .nameserver
             .iter()
             .filter(|s| parse_upstream(s).is_some())
