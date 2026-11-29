@@ -491,6 +491,7 @@ impl Config {
                 use_providers: Vec::new(),
                 url: None,
                 interval: None,
+                hidden: true, // chain materialization group is internal-only
             });
             let target = spec.target_group.clone()
                 .or_else(|| default_target.clone());
