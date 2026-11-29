@@ -277,6 +277,12 @@ pub struct ProxyGroupDef {
     pub use_providers: Vec<String>,
     pub url: Option<String>,
     pub interval: Option<u64>,
+    /// The App hides groups whose `hidden` is true (e.g. the script's
+    /// "Auto/Fallback/LoadBalance" and per-region auto-test groups). Without
+    /// propagating it, getProxies marks every group visible and the proxy
+    /// list grows a wall of internal groups.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

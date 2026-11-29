@@ -224,6 +224,8 @@ pub struct GroupState {
     /// Built with `include-all: true`: provider nodes join at engine
     /// build, like GLOBAL's members do.
     pub include_all: bool,
+    /// Hidden from the App's proxy list when true (script auto-test groups).
+    pub hidden: bool,
     /// Selected index for `select`; rolling counter for `load-balance`.
     cursor: AtomicUsize,
     /// Whether an explicit selection (from the App's selected-map or a
@@ -272,6 +274,9 @@ pub struct ProxyInfo {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
     pub selected: Option<String>,
+    /// Whether this group is internal-only and should be hidden from the App's
+    /// proxy list (script auto-test groups, generated GLOBAL, etc.).
+    pub hidden: bool,
 }
 
 /// Regional flags/words present in a group name, used to fill an empty
@@ -638,6 +643,7 @@ impl OutboundManager {
             members: global_members,
             url: None,
             include_all: false,
+            hidden: true,
             cursor: AtomicUsize::new(0),
             explicit: AtomicBool::new(false),
         });
@@ -658,6 +664,7 @@ impl OutboundManager {
                 members,
                 url: g.url.clone(),
                 include_all: g.include_all,
+                hidden: g.hidden,
                 cursor: AtomicUsize::new(0),
                 explicit: AtomicBool::new(false),
             });
@@ -986,6 +993,7 @@ impl OutboundManager {
             icon: None,
             members: Vec::new(),
             selected: None,
+            hidden: false,
         }).collect();
         let mut groups: Vec<ProxyInfo> = self.groups.values().map(|g| ProxyInfo {
             name: g.name.clone(),
@@ -993,6 +1001,7 @@ impl OutboundManager {
             icon: g.icon.clone(),
             members: g.members.clone(),
             selected: g.selected(),
+            hidden: g.hidden,
         }).collect();
         items.append(&mut groups);
         items.sort_by(|a, b| a.name.cmp(&b.name));

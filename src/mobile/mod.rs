@@ -317,9 +317,11 @@ fn handle_get_proxies(call: &MethodCall) -> Vec<u8> {
                 if let Some(sel) = &item.selected {
                     view.insert("now".into(), Value::String(sel.clone()));
                 }
-                // The App filters groups with `hidden == false`; the built-in
-                // GLOBAL is hidden, exactly like the Go kernel.
-                view.insert("hidden".into(), Value::Bool(item.name == "GLOBAL"));
+                // The App filters groups with `hidden == false`. Propagate the
+                // real flag from the profile so script auto-test groups
+                // (hidden: true) stay out of the proxy list, like the Go
+                // kernel does.
+                view.insert("hidden".into(), Value::Bool(item.hidden));
             }
             views.insert(item.name.clone(), Value::Object(view));
         }
@@ -2237,10 +2239,12 @@ mod tests {
     #[test]
     fn get_proxies_returns_all_and_views() {
         let _guard = crate::runtime_state::TEST_LOCK.lock().unwrap();
-        // Ensure an engine exists from a config with a group.
+        // Ensure an engine exists from a config with a group. One group is
+        // hidden, like the script's auto-test groups, so getProxies must pass
+        // that flag through instead of marking every group visible.
         let _ = block_on(crate::runtime_state::apply_config(
             crate::config::Config::from_str(
-                "proxies:\n  - {name: n1, type: direct}\nproxy-groups:\n  - {name: g1, type: select, proxies: [n1, DIRECT]}\n",
+                "proxies:\n  - {name: n1, type: direct}\nproxy-groups:\n  - {name: g1, type: select, proxies: [n1, DIRECT]}\n  - {name: hidden-auto, type: url-test, proxies: [n1], hidden: true, url: https://example.com}\n",
             ).unwrap(),
             std::path::PathBuf::from("c.yaml"),
             std::path::PathBuf::from("."),
@@ -2255,6 +2259,7 @@ mod tests {
         // built-in GLOBAL is hidden, matching the Go kernel.
         assert_eq!(r["result"]["proxies"]["g1"]["hidden"], false);
         assert_eq!(r["result"]["proxies"]["GLOBAL"]["hidden"], true);
+        assert_eq!(r["result"]["proxies"]["hidden-auto"]["hidden"], true);
     }
 
     #[test]
