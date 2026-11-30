@@ -96,8 +96,6 @@ pub struct SkywardRuntime {
     state: Mutex<Option<Arc<AppState>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     home_dir: PathBuf,
-    #[allow(dead_code)]
-    embed_mode: bool,
     hooks: HooksCell,
 }
 
@@ -162,7 +160,6 @@ pub extern "C" fn skyward_create(opts: *const SkywardOptions) -> *mut SkywardHan
             Ok(p) => p,
             Err(_) => return ptr::null_mut(),
         };
-        let embed_mode = unsafe { !opts.is_null() && (*opts).embed_mode };
         let tokio = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
             Ok(rt) => rt,
             Err(e) => {
@@ -175,7 +172,6 @@ pub extern "C" fn skyward_create(opts: *const SkywardOptions) -> *mut SkywardHan
             state: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             home_dir,
-            embed_mode,
             hooks: HooksCell(Mutex::new(None)),
         });
         Box::into_raw(Box::new(handle))

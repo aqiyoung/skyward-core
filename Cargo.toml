@@ -9,6 +9,9 @@ license = "GPL-3.0-only"
 name = "skyward_core"
 crate-type = ["rlib", "cdylib"]
 
+[profile.release]
+lto = "thin"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

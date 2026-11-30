@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use async_trait::async_trait;
@@ -874,10 +873,6 @@ impl OutboundManager {
         self.groups.get(group).map(|g| g.set_selected(member)).unwrap_or(false)
     }
 }
-
-// Keep IpAddr referenced so the import stays meaningful for future IP rules.
-#[allow(dead_code)]
-fn _ip_marker(_: Option<IpAddr>) {}
 
 #[cfg(test)]
 mod tests {
