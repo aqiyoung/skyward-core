@@ -158,31 +158,43 @@ impl<S> WsStream<S> {
 
     /// Try to decode one frame from `raw`. Returns the (fin, opcode, payload)
     /// and consumes it, or None when more bytes are needed.
-    fn next_frame(&mut self) -> Option<(bool, u8, Vec<u8>)> {
+    fn next_frame(&mut self) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
         if self.raw.len() < 2 {
-            return None;
+            return Ok(None);
         }
         let fin = self.raw[0] & 0x80 != 0;
         let opcode = self.raw[0] & 0x0f;
         let masked = self.raw[1] & 0x80 != 0;
-        let mut len = (self.raw[1] & 0x7f) as u64;
+        let len_code = self.raw[1] & 0x7f;
+        if opcode & 0x08 != 0 {
+            if !matches!(opcode, OP_CLOSE | OP_PING | OP_PONG) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ws: reserved control opcode"));
+            }
+            if !fin {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ws: fragmented control frame"));
+            }
+            if len_code >= 126 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ws: control payload exceeds 125 bytes"));
+            }
+        }
+        let mut len = len_code as u64;
         let mut pos = 2;
         if len == 126 {
             if self.raw.len() < pos + 2 {
-                return None;
+                return Ok(None);
             }
             len = u16::from_be_bytes([self.raw[pos], self.raw[pos + 1]]) as u64;
             pos += 2;
         } else if len == 127 {
             if self.raw.len() < pos + 8 {
-                return None;
+                return Ok(None);
             }
             len = u64::from_be_bytes(self.raw[pos..pos + 8].try_into().unwrap());
             pos += 8;
         }
         let mask = if masked {
             if self.raw.len() < pos + 4 {
-                return None;
+                return Ok(None);
             }
             let m: [u8; 4] = self.raw[pos..pos + 4].try_into().unwrap();
             pos += 4;
@@ -190,17 +202,21 @@ impl<S> WsStream<S> {
         } else {
             None
         };
-        let len = len as usize;
-        if self.raw.len() < pos + len {
-            return None;
+        let len = usize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ws: frame length does not fit platform"))?;
+        let frame_end = pos
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws: frame length overflow"))?;
+        if self.raw.len() < frame_end {
+            return Ok(None);
         }
-        let mut payload: Vec<u8> = self.raw.drain(..pos + len).skip(pos).collect();
+        let mut payload: Vec<u8> = self.raw.drain(..frame_end).skip(pos).collect();
         if let Some(mask) = mask {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
         }
-        Some((fin, opcode, payload))
+        Ok(Some((fin, opcode, payload)))
     }
 
     fn build_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -254,28 +270,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             if self.closed {
                 return Poll::Ready(Ok(()));
             }
-            if let Some((fin, opcode, payload)) = self.next_frame() {
-                match opcode {
-                    OP_CONT | OP_BINARY | 1 => {
-                        self.message.extend_from_slice(&payload);
-                        if fin {
-                            let message = std::mem::take(&mut self.message);
-                            self.ready.extend(message);
+            match self.next_frame() {
+                Err(error) => return Poll::Ready(Err(error)),
+                Ok(Some((fin, opcode, payload))) => {
+                    match opcode {
+                        OP_CONT | OP_BINARY | 1 => {
+                            self.message.extend_from_slice(&payload);
+                            if fin {
+                                let message = std::mem::take(&mut self.message);
+                                self.ready.extend(message);
+                            }
                         }
+                        OP_CLOSE => {
+                            self.closed = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        OP_PING => {
+                            // Best-effort pong; a busy socket just drops it.
+                            let frame = Self::build_frame(OP_PONG, &payload);
+                            let mut pinned = Pin::new(&mut self.inner);
+                            let _ = pinned.as_mut().poll_write(cx, &frame);
+                        }
+                        _ => {}
                     }
-                    OP_CLOSE => {
-                        self.closed = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    OP_PING => {
-                        // Best-effort pong; a busy socket just drops it.
-                        let frame = Self::build_frame(OP_PONG, &payload);
-                        let mut pinned = Pin::new(&mut self.inner);
-                        let _ = pinned.as_mut().poll_write(cx, &frame);
-                    }
-                    _ => {}
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
             }
             // Need more bytes from the wire.
             let mut chunk = [0u8; 8192];
@@ -371,8 +391,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        server_frame_with_fin(true, opcode, payload)
+    }
+
+    fn server_frame_with_fin(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
         // Server frames are unmasked.
-        let mut frame = vec![0x80 | opcode];
+        let mut frame = vec![(if fin { 0x80 } else { 0 }) | opcode];
         if payload.len() < 126 {
             frame.push(payload.len() as u8);
         } else {
@@ -381,6 +405,34 @@ mod tests {
         }
         frame.extend_from_slice(payload);
         frame
+    }
+
+    async fn assert_invalid_server_frame(frame: Vec<u8>) {
+        let (mut server, client) = tokio::io::duplex(4096);
+        let mut ws = WsStream::new(client);
+        server.write_all(&frame).await.unwrap();
+        let mut byte = [0u8; 1];
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), ws.read(&mut byte))
+            .await
+            .expect("invalid control header should be rejected before waiting for payload");
+        let error = result.expect_err("invalid control frame must return a protocol error");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    async fn read_masked_client_frame(server: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 2];
+        server.read_exact(&mut head).await.unwrap();
+        assert!(head[1] & 0x80 != 0, "client response frame must be masked");
+        let len = (head[1] & 0x7f) as usize;
+        assert!(len < 126, "control response should use its short length field");
+        let mut mask = [0u8; 4];
+        server.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        server.read_exact(&mut payload).await.unwrap();
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        (head[0] & 0x0f, payload)
     }
 
     #[tokio::test]
@@ -405,6 +457,66 @@ mod tests {
         let mut out = [0u8; 10];
         ws.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"fragmented");
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_control_headers_with_only_short_payloads() {
+        for opcode in [OP_CLOSE, OP_PING, OP_PONG] {
+            for len_code in [126u8, 127u8] {
+                let mut frame = vec![0x80 | opcode, len_code];
+                if len_code == 126 {
+                    frame.extend_from_slice(&126u16.to_be_bytes());
+                } else {
+                    frame.extend_from_slice(&(64u64 * 1024 * 1024).to_be_bytes());
+                }
+                frame.extend_from_slice(&[0x03, 0xE8]);
+                assert_invalid_server_frame(frame).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_non_final_control_frames() {
+        for opcode in [OP_CLOSE, OP_PING, OP_PONG] {
+            assert_invalid_server_frame(vec![opcode, 0]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_125_byte_control_frames_and_interleaved_ping() {
+        let (mut server, client) = tokio::io::duplex(4096);
+        let mut ws = WsStream::new(client);
+        let ping = vec![0xA5; 125];
+        server.write_all(&server_frame_with_fin(false, OP_BINARY, b"fragment-"))
+            .await
+            .unwrap();
+        server.write_all(&server_frame(OP_PING, &ping)).await.unwrap();
+        server.write_all(&server_frame(OP_CONT, b"payload")).await.unwrap();
+
+        let mut out = [0u8; 16];
+        ws.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"fragment-payload");
+        let (opcode, pong) = read_masked_client_frame(&mut server).await;
+        assert_eq!(opcode, OP_PONG);
+        assert_eq!(pong, ping);
+    }
+
+    #[tokio::test]
+    async fn accepts_maximum_pong_close_and_normal_extended_data_frames() {
+        let (mut server, client) = tokio::io::duplex(4096);
+        let mut ws = WsStream::new(client);
+        let pong = vec![0x5A; 125];
+        let data = vec![0x2A; 126];
+        let close = [0x03, 0xE8].into_iter().chain([0x44; 123]).collect::<Vec<_>>();
+        server.write_all(&server_frame(OP_PONG, &pong)).await.unwrap();
+        server.write_all(&server_frame(OP_BINARY, &data)).await.unwrap();
+        server.write_all(&server_frame(OP_CLOSE, &close)).await.unwrap();
+
+        let mut out = vec![0u8; data.len()];
+        ws.read_exact(&mut out).await.unwrap();
+        assert_eq!(out, data);
+        let mut byte = [0u8; 1];
+        assert_eq!(ws.read(&mut byte).await.unwrap(), 0);
     }
 
     #[tokio::test]
