@@ -312,10 +312,22 @@ fn parse_user_layer(layer: &Value) -> super::rcx_machine::UserLayer {
     user.profiles = text_map("profiles");
     user.scenarios = text_map("scenarios");
     user.strategies = text_map("strategies");
-    user.scenario = layer
-        .get("scenario")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    // The App expresses "Use scenario OFF" as scenarioOff: true while keeping
+    // the saved scenario id for later re-enabling. Honour that flag here:
+    // otherwise status() keeps reporting a scenario and the switch cannot be
+    // turned off (the UI derives its on/off state from the returned scenario).
+    let scenario_off = layer
+        .get("scenarioOff")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    user.scenario = if scenario_off {
+        None
+    } else {
+        layer
+            .get("scenario")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
     user.manual_mode = layer
         .get("manualMode")
         .and_then(|v| v.as_bool())
