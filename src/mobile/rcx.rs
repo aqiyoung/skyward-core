@@ -312,22 +312,19 @@ fn parse_user_layer(layer: &Value) -> super::rcx_machine::UserLayer {
     user.profiles = text_map("profiles");
     user.scenarios = text_map("scenarios");
     user.strategies = text_map("strategies");
-    // The App expresses "Use scenario OFF" as scenarioOff: true while keeping
-    // the saved scenario id for later re-enabling. Honour that flag here:
-    // otherwise status() keeps reporting a scenario and the switch cannot be
-    // turned off (the UI derives its on/off state from the returned scenario).
-    let scenario_off = layer
+    // Mirror Go's UserLayer: keep the saved scenario id (so turning the
+    // switch back on restores it) and carry scenarioOff as its own flag.
+    // active_scenario()/scenario_routes() then disable the scenario exactly
+    // like Go's activeScenario(), which returns "" when ScenarioOff is set.
+    // Setting scenario = None here would lose the saved id on re-enable.
+    user.scenario_off = layer
         .get("scenarioOff")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    user.scenario = if scenario_off {
-        None
-    } else {
-        layer
-            .get("scenario")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    };
+    user.scenario = layer
+        .get("scenario")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     user.manual_mode = layer
         .get("manualMode")
         .and_then(|v| v.as_bool())
@@ -464,6 +461,24 @@ fn topology_fingerprint(engine: &crate::tunnel::Engine, layer: &Value) -> String
             .get("scenario")
             .map(|v| v.to_string())
             .unwrap_or_default()
+    ));
+    // Toggling "Use scenario" off only flips scenarioOff (the saved id stays
+    // for re-enabling). Without it in the fingerprint the machine never
+    // rebuilds and status keeps reporting the old scenario, so the switch
+    // cannot be turned off. manualMode likewise changes the active scenario.
+    parts.push(format!(
+        "scenarioOff:{}",
+        layer
+            .get("scenarioOff")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    ));
+    parts.push(format!(
+        "manualMode:{}",
+        layer
+            .get("manualMode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     ));
     parts.push(format!(
         "strategies:{}",
