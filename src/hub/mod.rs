@@ -262,8 +262,12 @@ async fn stream_traffic(upgraded: hyper::upgrade::Upgraded, traffic: crate::comm
         }
         // Keep reading so we notice a client close frame.
         match tokio::time::timeout(std::time::Duration::from_millis(100), ws.recv_frame()).await {
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(None)) | Err(_) => {}
             Ok(Ok(Some(_))) => {}
+            Ok(Err(error)) => {
+                tracing::debug!("traffic websocket frame rejected: {}", error);
+                break;
+            }
         }
         previous = current;
     }
