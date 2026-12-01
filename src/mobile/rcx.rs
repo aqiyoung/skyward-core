@@ -725,6 +725,7 @@ pub async fn status() -> Value {
             routes: m.topology.routes.clone(),
             reload: m.reload_wanted(),
             manual_mode: m.user.manual_mode,
+            scenario_off: m.user.scenario_off,
             route_status: m.route_status(),
             scenario_title,
             scenario_source,
@@ -1039,12 +1040,21 @@ pub async fn status() -> Value {
     // dirty flag is consumed, mirroring Go clearing statusDirty on
     // publish (engine.go:184-190).
     machine().lock().unwrap().status_dirty = false;
+    // No active scenario means auto routing is off. Go's withStrategyReports
+    // leaves strategySupport false when there is no live registry, and the
+    // proxies page shows no "Auto" control prefix. Mirror that: with no
+    // scenario, publish no rcx groups and no strategy support.
+    let auto_routing_off = mview.scenario_off;
+    let groups = if auto_routing_off { Vec::new() } else { groups };
+    let strategies = if auto_routing_off {
+        serde_json::Map::new()
+    } else {
+        strategies
+    };
     json!({
         "running": running,
         "mode": mode,
-        // The App gates every strategy editor behind this flag
-        // (providers/routing.dart:131 canScriptGroupsProvider).
-        "strategySupport": true,
+        "strategySupport": !auto_routing_off,
         "strategies": strategies,
         "network": mview.network,
         "groups": groups,
@@ -1076,6 +1086,7 @@ struct MachineView {
     routes: super::rcx_scenario::AppliedRoutes,
     reload: bool,
     manual_mode: bool,
+    scenario_off: bool,
     route_status: Vec<super::rcx_scenario::RouteStatus>,
     scenario_title: String,
     scenario_source: String,
