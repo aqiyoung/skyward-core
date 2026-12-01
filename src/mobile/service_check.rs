@@ -155,6 +155,19 @@ impl ProbeEnv {
         self.send(ProbeRequest::get(url, max_body)).await
     }
 
+    pub(crate) async fn get_response(&self, url: &str, max_body: i64) -> Option<(u16, String, i64)> {
+        match self.get(url, max_body).await {
+            ProbeResult {
+                error: None,
+                status_code,
+                body,
+                delay_ms,
+                ..
+            } => Some((status_code, body, delay_ms)),
+            _ => None,
+        }
+    }
+
     /// HEAD with redirects disabled: the status + delay of one hop.
     /// Used by the RCX prober's latency and HTTP reachability checks.
     pub(crate) async fn head_status(&self, url: &str) -> Result<(u16, i64), ()> {

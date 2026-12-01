@@ -20,6 +20,7 @@ use crate::common::VERSION;
 pub mod chain_inspect;
 pub mod country_table;
 pub mod log_bridge;
+mod outbound_ip;
 pub mod profile_base;
 pub mod rcx;
 pub mod rcx_cond;
@@ -156,7 +157,7 @@ fn dispatch(data: &[u8]) -> Vec<u8> {
         "asyncTestDelay" => handle_test_delay(&call),
         "probe" => handle_probe(&call),
         "serviceCheck" => service_check::handle_service_check(&call),
-        "outboundIp" => handle_outbound_ip(&call),
+        "outboundIp" => outbound_ip::handle(&call),
         "getMemoryStats" => handle_memory_stats(&call),
         "validateProxies" => handle_validate_proxies(&call),
         "validateFilters" => handle_validate_filters(&call),
@@ -463,50 +464,6 @@ fn handle_probe(call: &MethodCall) -> Vec<u8> {
         }
     };
     ok(&call.id, block_on(future).unwrap_or_else(|_| json!({"status-code": 0, "delay": -2})))
-}
-
-fn handle_outbound_ip(call: &MethodCall) -> Vec<u8> {
-    #[derive(Deserialize, Default)]
-    struct Params {
-        #[serde(rename = "proxy-name")]
-        proxy_name: String,
-        urls: Vec<String>,
-        timeout: i64,
-    }
-    let params: Params = serde_json::from_value(call.arguments.clone()).unwrap_or_default();
-    let urls = if params.urls.is_empty() {
-        vec!["https://api.ipify.org".to_string()]
-    } else {
-        params.urls.clone()
-    };
-    let future = async move {
-        // The App rejects a probe whose stamp is older than the route it is
-        // drawing, so every answer has to carry the counters it was made under.
-        let (_, version) = route_snapshot().await;
-        let epoch = crate::runtime_state::core_epoch();
-        // First URL that answers wins (Dart supplies the parsers).
-        for url in &urls {
-            let probe_url = if url.starts_with("http://") || url.starts_with("https://") {
-                url.replace("https://", "http://")
-            } else {
-                format!("http://{}", url)
-            };
-            if let Some((status, body, delay)) = http_probe(&params.proxy_name, &probe_url, params.timeout).await {
-                if status >= 200 && status < 400 {
-                    return json!({
-                        "url": url, "body": body, "delay": delay, "chains": [],
-                        "core-epoch": epoch, "picks-version": version,
-                    });
-                }
-            }
-        }
-        json!({
-            "url": urls.first().cloned().unwrap_or_default(), "body": "", "delay": -2i64,
-            "chains": [], "error": "probe failed",
-            "core-epoch": epoch, "picks-version": version,
-        })
-    };
-    ok(&call.id, block_on(future).unwrap_or_else(|_| json!({"error": "probe failed"})))
 }
 
 fn handle_memory_stats(call: &MethodCall) -> Vec<u8> {
