@@ -197,12 +197,12 @@ impl<S> WsStream<S> {
             // A peer-declared multi-GB frame must not drive an allocation or
             // an overflowing `pos + len` (panic in debug, wrap in release).
             if len > MAX_FRAME {
-                return None;
+                return Ok(None);
             }
         }
         // Reject anything beyond the cap (also covers 16-bit extended lengths).
         if len > MAX_FRAME as u64 {
-            return None;
+            return Ok(None);
         }
         let mask = if masked {
             if self.raw.len() < pos + 4 {
